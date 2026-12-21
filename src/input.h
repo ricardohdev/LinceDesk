@@ -12,7 +12,8 @@ bool injectMouse(uint8_t action, uint8_t button, int32_t wheelData, uint16_t nx,
 // Injects a keyboard event on the host using SendInput.
 bool injectKey(uint16_t vk, uint16_t scan, uint32_t flags);
 
-// Sends Ctrl+Alt+Del via SendSAS when permitted by Windows policy.
+// Sends Ctrl+Alt+Del. Windows only accepts it from a service or a UIAccess program allowed by policy;
+// returns false when this process does not qualify (SendSAS itself reports nothing).
 bool sendSas();
 
 // Local input blocking (low-level hooks). Must be installed/uninstalled on the UI thread.

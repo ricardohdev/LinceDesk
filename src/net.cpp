@@ -50,6 +50,21 @@ bool recvAll(SOCKET s, void* data, size_t len) {
     return true;
 }
 
+bool recvAllUntil(SOCKET s, void* data, size_t len, uint64_t deadlineMs) {
+    char* p = static_cast<char*>(data);
+    while (len > 0) {
+        const uint64_t now = nowMs();
+        if (now >= deadlineMs) return false;
+        const DWORD left = DWORD(deadlineMs - now);
+        setsockopt(s, SOL_SOCKET, SO_RCVTIMEO, reinterpret_cast<const char*>(&left), sizeof(left));
+        int n = recv(s, p, int(len > 0x40000000 ? 0x40000000 : len), 0);
+        if (n <= 0) return false;
+        p += n;
+        len -= size_t(n);
+    }
+    return true;
+}
+
 void closeSocket(SOCKET& s) {
     if (s != INVALID_SOCKET) {
         ::shutdown(s, SD_BOTH);

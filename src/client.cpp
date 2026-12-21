@@ -41,6 +41,32 @@ ClientSession::~ClientSession() {
     close();
 }
 
+bool ClientSession::parseSessionInfo(const std::vector<uint8_t>& payload, ClientSessionInfo& info) {
+    net::ByteReader r(payload);
+    std::string hostNameUtf8;
+    uint16_t tcount = 0;
+    if (!r.str(hostNameUtf8, 512) || !r.u16(tcount) || tcount == 0 || tcount > 64) return false;
+    info.hostName = wide(hostNameUtf8);
+    for (uint16_t i = 0; i < tcount; ++i) {
+        ClientTarget t;
+        std::string labelUtf8;
+        int32_t l = 0, tp = 0, rt = 0, bt = 0, mi = 0;
+        if (!r.str(labelUtf8, 512) || !r.i32(l) || !r.i32(tp) || !r.i32(rt) || !r.i32(bt) || !r.i32(mi)) return false;
+        t.label = wide(labelUtf8);
+        t.rect = { l, tp, rt, bt };
+        t.monitorIndex = mi;
+        info.targets.push_back(t);
+    }
+    uint16_t cur = 0, fps = 30, tile = 64;
+    uint32_t flags = 0;
+    if (!r.u16(cur) || !r.u16(fps) || !r.u32(flags) || !r.u16(tile)) return false;
+    info.currentTarget = std::clamp<int>(cur, 0, int(info.targets.size()) - 1);
+    info.fps = fps ? fps : 30;
+    info.flags = flags;
+    info.tileSize = tile ? tile : 64;
+    return true;
+}
+
 bool ClientSession::connectTo(const std::string& host, uint16_t port, const std::string& password,
                               ClientSessionInfo& infoOut, std::wstring& err, int timeoutMs) {
     if (sock_ != INVALID_SOCKET) { err = L"Sessão já conectada."; return false; }
@@ -91,41 +117,26 @@ bool ClientSession::connectTo(const std::string& host, uint16_t port, const std:
         net::ByteWriter w;
         w.str(getComputerNameUtf8());
         w.u32(proto::kVersion);
-        w.u32(h264::decoderAvailable() ? uint32_t(proto::CAP_H264) : 0u);
+        w.u32((h264::decoderAvailable() ? uint32_t(proto::CAP_H264) : 0u) | uint32_t(proto::CAP_CURSOR));
         if (!channel_.sendMsg(proto::MSG_CLIENT_HELLO, w.vec())) return fail(L"Falha ao enviar o hello.");
     }
 
+    net::setTimeouts(sock_, 45000, 10000); // someone at the host may have to approve the connection (30 s)
     uint16_t type = 0;
     std::vector<uint8_t> payload;
     for (int tries = 0; tries < 4; ++tries) {
         if (!channel_.recvMsg(type, payload)) return fail(L"Conexão encerrada antes do início da sessão.");
         if (type == proto::MSG_SESSION_INFO) break;
+        if (type == proto::MSG_DISCONNECT) {
+            std::wstring why = wide(std::string(reinterpret_cast<const char*>(payload.data()), payload.size()));
+            return fail(why.empty() ? L"Conexão recusada pelo computador remoto." : why);
+        }
         if (type == proto::MSG_PING) { channel_.sendMsg(proto::MSG_PONG, payload); tries--; continue; }
     }
     if (type != proto::MSG_SESSION_INFO) return fail(L"Resposta inesperada do servidor.");
-    net::ByteReader r(payload);
     ClientSessionInfo info;
-    std::string hostNameUtf8;
-    uint16_t tcount = 0;
-    if (!r.str(hostNameUtf8, 512) || !r.u16(tcount) || tcount == 0 || tcount > 64) return fail(L"Informações de sessão inválidas.");
-    info.hostName = wide(hostNameUtf8);
-    for (uint16_t i = 0; i < tcount; ++i) {
-        ClientTarget t;
-        std::string labelUtf8;
-        int32_t l = 0, tp = 0, rt = 0, bt = 0, mi = 0;
-        if (!r.str(labelUtf8, 512) || !r.i32(l) || !r.i32(tp) || !r.i32(rt) || !r.i32(bt) || !r.i32(mi)) return fail(L"Informações de tela inválidas.");
-        t.label = wide(labelUtf8);
-        t.rect = { l, tp, rt, bt };
-        t.monitorIndex = mi;
-        info.targets.push_back(t);
-    }
-    uint16_t cur = 0, fps = 30, tile = 64;
-    uint32_t flags = 0;
-    if (!r.u16(cur) || !r.u16(fps) || !r.u32(flags) || !r.u16(tile)) return fail(L"Informações de sessão incompletas.");
-    info.currentTarget = std::clamp<int>(cur, 0, int(info.targets.size()) - 1);
-    info.fps = fps ? fps : 30;
-    info.flags = flags;
-    info.tileSize = tile ? tile : 64;
+    if (!parseSessionInfo(payload, info)) return fail(L"Informações de sessão inválidas.");
+    targetCount_ = int(info.targets.size());
     info_ = info;
     frameTarget_ = info.currentTarget;
     infoOut = info;
@@ -346,6 +357,32 @@ void ClientSession::handleMessage(uint16_t type, std::vector<uint8_t>& payload, 
             }
             return;
         }
+        case proto::MSG_SESSION_INFO: {
+            ClientSessionInfo info;
+            if (!parseSessionInfo(payload, info)) return;
+            info_ = info;
+            targetCount_ = int(info.targets.size());
+            if (cb_.onSessionInfo) cb_.onSessionInfo(info);
+            return;
+        }
+        case proto::MSG_CURSOR: {
+            ClientCursor c;
+            if (!r.u8(c.kind)) return;
+            if (c.kind == proto::CURSOR_SYSTEM) {
+                if (!r.u16(c.systemId)) return;
+            } else if (c.kind == proto::CURSOR_CUSTOM) {
+                uint16_t w = 0, h = 0, hx = 0, hy = 0;
+                if (!r.u16(w) || !r.u16(h) || !r.u16(hx) || !r.u16(hy)) return;
+                if (w == 0 || h == 0 || w > proto::kMaxCursorSize || h > proto::kMaxCursorSize || hx >= w || hy >= h) return;
+                c.w = w; c.h = h; c.hotX = hx; c.hotY = hy;
+                c.bgra.resize(size_t(w) * h * 4);
+                if (!r.bytes(c.bgra.data(), c.bgra.size())) return;
+            } else if (c.kind != proto::CURSOR_DEFAULT) {
+                return;
+            }
+            if (cb_.onCursor) cb_.onCursor(c);
+            return;
+        }
         case proto::MSG_NOTIFY: {
             std::wstring text = wide(std::string(reinterpret_cast<const char*>(payload.data()), payload.size()));
             if (cb_.onNotice) cb_.onNotice(text);
@@ -506,7 +543,7 @@ int ClientSession::currentTarget() {
 }
 
 void ClientSession::requestTarget(int idx) {
-    if (idx < 0 || idx >= int(info_.targets.size())) return;
+    if (idx < 0 || idx >= targetCount_.load()) return;
     net::ByteWriter w; w.u16(uint16_t(idx));
     channel_.sendMsg(proto::MSG_REQUEST_TARGET, w.vec());
 }

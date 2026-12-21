@@ -12,12 +12,26 @@ struct MonitorDesc {
 };
 
 std::vector<MonitorDesc> enumerateMonitors();
+// Tests only: replaces the real monitor list (an empty list restores it).
+void setMonitorsForTest(const std::vector<MonitorDesc>& monitors);
 
 struct CaptureTarget {
     int monitorIndex = -1; // -1 = all monitors (virtual desktop)
     RECT rect{};
     std::wstring label;
+    std::wstring device; // display device name; empty for the virtual desktop
 };
+bool sameTargets(const std::vector<CaptureTarget>& a, const std::vector<CaptureTarget>& b);
+
+// Shape of the host mouse pointer (the pointer itself is never part of the captured image).
+struct CursorShape {
+    uint8_t kind = 0;      // proto::CursorKind
+    uint16_t systemId = 0; // IDC_* ordinal when kind == CURSOR_SYSTEM
+    int w = 0, h = 0, hotX = 0, hotY = 0;
+    std::vector<uint8_t> bgra;
+};
+// Returns true and fills out when the pointer shape differs from the one behind lastHandle.
+bool pollCursorShape(HCURSOR& lastHandle, bool& haveLast, CursorShape& out);
 
 std::vector<CaptureTarget> buildCaptureTargets(const std::vector<MonitorDesc>& monitors, int& configMonitor);
 // Maps a host config value (-1 = all monitors, >=0 physical monitor index) to a capture target index.

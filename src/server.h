@@ -18,6 +18,8 @@ struct ServerOptions {
     bool requireApproval = false;
     int monitorConfig = -1; // -1 = all monitors, otherwise physical monitor index
     int fps = 30;
+    bool clipboard = true;  // share clipboard text with the client
+    bool keepAwake = true;  // keep the PC and display on while the server waits (always on during a session)
 };
 
 class Session;
@@ -51,6 +53,8 @@ public:
     void disconnectActive(const std::wstring& reason = L"Conexão encerrada pelo computador.");
     void setRequireApproval(bool v) { requireApproval_ = v; }
     void setPassword(const std::string& password);
+    void setClipboardEnabled(bool v) { clipboard_ = v; }
+    void setKeepAwake(bool v); // UI thread (the execution state belongs to the calling thread)
 
     std::vector<CaptureTarget> targetsCopy() const;
 
@@ -62,13 +66,16 @@ private:
     void releaseSlot();
     void log(int level, const std::wstring& text);
     bool isLocked(const std::string& ip, uint64_t& waitMs);
-    void recordFailure(const std::string& ip);
+    // Re-reads the monitors; returns true when the capture targets changed.
+    bool refreshTargets(std::vector<CaptureTarget>& out, int& initialTarget);
+    bool askApproval(const std::wstring& clientName, const std::wstring& ip);
     void clearFailures(const std::string& ip);
 
     SOCKET listen_ = INVALID_SOCKET;
     std::thread acceptThread_;
     std::atomic<bool> running_{false};
     std::atomic<bool> requireApproval_{false};
+    std::atomic<bool> clipboard_{true};
     ServerOptions opt_;
     HWND notify_ = nullptr;
     mutable std::mutex notifyMx_;
@@ -80,6 +87,8 @@ private:
 
     uint32_t pending_ = 0;
     std::vector<SOCKET> pendingSockets_;
+    std::map<std::string, int> preAuth_; // unauthenticated connections per IP (activeMx_)
+    int preAuthTotal_ = 0;
 
     std::mutex lockMx_;
     struct FailInfo { int fails = 0; uint64_t until = 0; };

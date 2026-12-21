@@ -85,6 +85,8 @@ private:
 
 bool sendAll(SOCKET s, const void* data, size_t len);
 bool recvAll(SOCKET s, void* data, size_t len);
+// Like recvAll, but the whole buffer must arrive before deadlineMs (nowMs clock), however slowly the peer trickles bytes.
+bool recvAllUntil(SOCKET s, void* data, size_t len, uint64_t deadlineMs);
 void closeSocket(SOCKET& s);
 void setTimeouts(SOCKET s, DWORD recvMs, DWORD sendMs);
 void setNoDelay(SOCKET s, bool on);

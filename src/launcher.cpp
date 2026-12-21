@@ -20,8 +20,8 @@ constexpr float kLeftX = 260.0f, kLeftW = 486.0f, kRightX = 764.0f, kRightW = 28
 constexpr float kCardAY = 96.0f, kCardAH = 164.0f;
 constexpr float kCardBY = 274.0f, kCardBH = 178.0f;
 constexpr float kCardFY = 466.0f, kCardFH = 164.0f;
-constexpr float kCardCY = 96.0f, kCardCH = 270.0f;
-constexpr float kCardDY = 380.0f, kCardDH = 224.0f;
+constexpr float kCardCY = 96.0f, kCardCH = 316.0f;
+constexpr float kCardDY = 426.0f, kCardDH = 178.0f;
 constexpr float kClientX = 366.0f, kClientW = 580.0f, kClientY = 108.0f, kClientH = 384.0f;
 
 float computeScaleForWorkArea(const RECT& work, float dpiScale) {
@@ -225,9 +225,10 @@ void LauncherWindow::layout() {
     setHit(H_HOST_REGEN_PASS, kLeftX + 382, kCardAY + 112, 86, 36);
     setHit(H_HOST_TOGGLE_APPROVAL, kRightX + 16, kCardCY + 32, kRightW - 32, 44);
     setHit(H_HOST_TOGGLE_BLOCK, kRightX + 16, kCardCY + 78, kRightW - 32, 46);
-    setHit(H_HOST_MONITOR, kRightX + 16, kCardCY + 150, kRightW - 32, 34);
-    setHit(H_HOST_FPS, kRightX + 16, kCardCY + 210, 112, 34);
-    setHit(H_HOST_FIREWALL, kRightX + 138, kCardCY + 210, 134, 34);
+    setHit(H_HOST_TOGGLE_CLIPBOARD, kRightX + 16, kCardCY + 126, kRightW - 32, 44);
+    setHit(H_HOST_MONITOR, kRightX + 16, kCardCY + 196, kRightW - 32, 34);
+    setHit(H_HOST_FPS, kRightX + 16, kCardCY + 256, 112, 34);
+    setHit(H_HOST_FIREWALL, kRightX + 138, kCardCY + 256, 134, 34);
     setHit(H_HOST_ADMIN, kRightX + kRightW - 124, 616, 124, 30);
     setHit(H_HOST_RDP, 696, 28, 356, 38);
     setHit(H_CLIENT_CONNECT, kClientX + 28, kClientY + 266, 524, 46);
@@ -428,6 +429,8 @@ void LauncherWindow::startHost() {
     opt.requireApproval = cfg_.requireApproval;
     opt.monitorConfig = monitorConfig_;
     opt.fps = cfg_.fps;
+    opt.clipboard = cfg_.clipboardSync;
+    opt.keepAwake = cfg_.keepAwake;
     std::wstring err;
     if (!server_.start(opt, hwnd_, err)) {
         hostError_ = err;
@@ -476,6 +479,22 @@ void LauncherWindow::toggleBlockInput() {
     InvalidateRect(hwnd_, nullptr, FALSE);
 }
 
+void LauncherWindow::toggleClipboard() {
+    cfg_.clipboardSync = !cfg_.clipboardSync;
+    server_.setClipboardEnabled(cfg_.clipboardSync);
+    if (viewer_) viewer_->setClipboardEnabled(cfg_.clipboardSync);
+    cfg_.save();
+    InvalidateRect(hwnd_, nullptr, FALSE);
+}
+
+void LauncherWindow::toggleKeepAwake() {
+    cfg_.keepAwake = !cfg_.keepAwake;
+    server_.setKeepAwake(cfg_.keepAwake);
+    cfg_.save();
+    addLog(0, cfg_.keepAwake ? L"Este PC fica acordado enquanto o servidor estiver ativo."
+                             : L"Este PC pode dormir quando não houver sessão; dormindo, ele não aceita conexões.", true);
+}
+
 void LauncherWindow::hostSendFile() {
     if (!server_.hasClient()) return;
     std::wstring path;
@@ -500,7 +519,7 @@ void LauncherWindow::chooseHostMonitor() {
         AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
         AppendMenuW(menu, MF_STRING | (monitorConfig_ == -1 ? MF_CHECKED : 0), 1000, L"Todos os monitores (tela virtual)");
     }
-    POINT pt{ int((kRightX + 16) * scale_), int((kCardCY + 150 + 34) * scale_) };
+    POINT pt{ int((kRightX + 16) * scale_), int((kCardCY + 196 + 34) * scale_) };
     ClientToScreen(hwnd_, &pt);
     SetForegroundWindow(hwnd_);
     int cmd = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_LEFTALIGN | TPM_TOPALIGN | TPM_RIGHTBUTTON, pt.x, pt.y, 0, hwnd_, nullptr);
@@ -526,7 +545,7 @@ void LauncherWindow::chooseHostFps() {
         std::wstring label = std::to_wstring(fpsOptions[i]) + L" fps";
         AppendMenuW(menu, flags, UINT_PTR(i + 1), label.c_str());
     }
-    POINT pt{ int((kRightX + 16) * scale_), int((kCardCY + 210 + 34) * scale_) };
+    POINT pt{ int((kRightX + 16) * scale_), int((kCardCY + 256 + 34) * scale_) };
     ClientToScreen(hwnd_, &pt);
     SetForegroundWindow(hwnd_);
     int cmd = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_LEFTALIGN | TPM_TOPALIGN | TPM_RIGHTBUTTON, pt.x, pt.y, 0, hwnd_, nullptr);
@@ -541,8 +560,20 @@ void LauncherWindow::chooseHostFps() {
 }
 
 void LauncherWindow::freeFirewall() {
+    HMENU menu = CreatePopupMenu();
+    AppendMenuW(menu, MF_STRING, 1, L"Só redes privadas (recomendado)");
+    AppendMenuW(menu, MF_STRING, 2, L"Rede local, inclusive marcada como Pública");
+    AppendMenuW(menu, MF_STRING, 3, L"Qualquer origem (VPN ou outra sub-rede)");
+    POINT pt{ int((kRightX + 138) * scale_), int((kCardCY + 256 + 34) * scale_) };
+    ClientToScreen(hwnd_, &pt);
+    SetForegroundWindow(hwnd_);
+    int cmd = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_LEFTALIGN | TPM_TOPALIGN | TPM_RIGHTBUTTON, pt.x, pt.y, 0, hwnd_, nullptr);
+    DestroyMenu(menu);
+    PostMessageW(hwnd_, WM_NULL, 0, 0);
+    if (cmd < 1) return;
+    const FirewallScope scope = cmd == 1 ? FirewallScope::PrivateLan : (cmd == 2 ? FirewallScope::AnyLan : FirewallScope::Anywhere);
     std::wstring msg;
-    bool ok = ensureFirewallRule(uint16_t(cfg_.port), msg);
+    bool ok = ensureFirewallRule(uint16_t(cfg_.port), scope, msg);
     addLog(ok ? 1 : 2, msg, true);
     InvalidateRect(hwnd_, nullptr, FALSE);
 }
@@ -626,6 +657,7 @@ void LauncherWindow::finishConnect(ConnectResult* res) {
         viewer_.reset();
         viewer_ = std::make_unique<ViewerWindow>(hInst_, owner, res->session, res->info, address,
                                                 [this](const std::wstring& t) { addLog(0, t, true); });
+        viewer_->setClipboardEnabled(cfg_.clipboardSync);
         if (!viewer_->create()) {
             viewer_.reset();
             clientError_ = L"Não foi possível abrir a janela de visualização remota.";
@@ -723,6 +755,8 @@ void LauncherWindow::showTrayMenu() {
     AppendMenuW(m, MF_STRING, 1, L"Abrir LinceDesk");
     AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
     AppendMenuW(m, MF_STRING, 2, server_.isRunning() ? L"Parar servidor" : L"Iniciar servidor");
+    AppendMenuW(m, MF_STRING | (cfg_.keepAwake ? MF_CHECKED : 0), 4, L"Manter este PC acordado com o servidor ativo");
+    AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
     AppendMenuW(m, MF_STRING, 3, L"Sair");
     POINT pt{};
     GetCursorPos(&pt);
@@ -735,6 +769,7 @@ void LauncherWindow::showTrayMenu() {
         if (server_.isRunning()) stopHost();
         else startHost();
     } else if (cmd == 3) requestExit();
+    else if (cmd == 4) toggleKeepAwake();
 }
 
 void LauncherWindow::handleTray(WPARAM, LPARAM lParam) {
@@ -1130,21 +1165,24 @@ void LauncherWindow::paintHost(Graphics& g, float, float H) {
     drawToggle(g, kRightX + 16, kCardCY + 78, kRightW - 32, 46, L"Bloquear mouse e teclado locais",
                L"Emergência para liberar: Ctrl+Alt+F12", cfg_.blockLocalInput,
                hover_ == H_HOST_TOGGLE_BLOCK, true);
-    drawText(g, L"TELA MONITORADA", RectF(kRightX + 16, kCardCY + 134, 160, 14), 9.5f, col(kTextMute), F_BOLD, 0, 0, false, L"Segoe UI Semibold");
+    drawToggle(g, kRightX + 16, kCardCY + 126, kRightW - 32, 44, L"Compartilhar texto copiado",
+               L"Área de transferência entre os dois PCs", cfg_.clipboardSync,
+               hover_ == H_HOST_TOGGLE_CLIPBOARD, true);
+    drawText(g, L"TELA MONITORADA", RectF(kRightX + 16, kCardCY + 180, 160, 14), 9.5f, col(kTextMute), F_BOLD, 0, 0, false, L"Segoe UI Semibold");
     std::wstring monText;
     if (monitorConfig_ == -1) monText = monitors_.size() > 1 ? L"Todos os monitores" : (monitors_.empty() ? L"Monitor 1" : monitors_[0].label);
     else if (monitorConfig_ >= 0 && monitorConfig_ < int(monitors_.size())) monText = monitors_[monitorConfig_].label;
     else monText = L"Monitor 1";
-    drawDropdown(g, kRightX + 16, kCardCY + 150, kRightW - 32, 34, monText, hover_ == H_HOST_MONITOR, !running);
-    drawText(g, L"TAXA DE QUADROS", RectF(kRightX + 16, kCardCY + 194, 110, 14), 9.5f, col(kTextMute), F_BOLD, 0, 0, false, L"Segoe UI Semibold");
-    drawDropdown(g, kRightX + 16, kCardCY + 210, 112, 34, std::to_wstring(cfg_.fps) + L" fps", hover_ == H_HOST_FPS, true);
-    drawButton(g, kRightX + 138, kCardCY + 210, 134, 34, L"Liberar firewall", hover_ == H_HOST_FIREWALL, true, 0, 11.5f);
+    drawDropdown(g, kRightX + 16, kCardCY + 196, kRightW - 32, 34, monText, hover_ == H_HOST_MONITOR, !running);
+    drawText(g, L"TAXA DE QUADROS", RectF(kRightX + 16, kCardCY + 240, 110, 14), 9.5f, col(kTextMute), F_BOLD, 0, 0, false, L"Segoe UI Semibold");
+    drawDropdown(g, kRightX + 16, kCardCY + 256, 112, 34, std::to_wstring(cfg_.fps) + L" fps", hover_ == H_HOST_FPS, true);
+    drawButton(g, kRightX + 138, kCardCY + 256, 134, 34, L"Liberar firewall", hover_ == H_HOST_FIREWALL, true, 0, 11.5f);
 
     // ---------------- Card D: atividade ----------------
     drawCard(g, kRightX, kCardDY, kRightW, kCardDH, L"ATIVIDADE");
     int shown = 0;
     for (auto& it : logs_) {
-        if (shown >= 7) break;
+        if (shown >= 5) break;
         float ly = kCardDY + 39.0f + float(shown) * 24.0f;
         drawText(g, it.time, RectF(kRightX + 18, ly, 52, 18), 10.0f, col(0x5F7390), F_REG, 0, 0, false);
         Color tc = col(kTextDim);
@@ -1342,6 +1380,11 @@ LRESULT LauncherWindow::proc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) 
         case kMsgTray:
             handleTray(wParam, lParam);
             return 0;
+        case WM_DISPLAYCHANGE: // the server follows the change by itself; this refreshes the options card
+            monitors_ = enumerateMonitors();
+            monitorConfig_ = cfg_.monitor < int(monitors_.size()) ? cfg_.monitor : 0;
+            InvalidateRect(hwnd, nullptr, FALSE);
+            return 0;
         case WM_CLIPBOARDUPDATE: {
             if (quitting_) return 0;
             std::wstring text;
@@ -1406,6 +1449,7 @@ LRESULT LauncherWindow::proc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) 
                     break;
                 case H_HOST_TOGGLE_APPROVAL: toggleApproval(); break;
                 case H_HOST_TOGGLE_BLOCK: toggleBlockInput(); break;
+                case H_HOST_TOGGLE_CLIPBOARD: toggleClipboard(); break;
                 case H_HOST_MONITOR: chooseHostMonitor(); break;
                 case H_HOST_FPS: chooseHostFps(); break;
                 case H_HOST_FIREWALL: freeFirewall(); break;

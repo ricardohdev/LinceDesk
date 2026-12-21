@@ -69,6 +69,7 @@ ViewerWindow::~ViewerWindow() {
         hookInstalled_ = false;
     }
     if (session_) session_->close();
+    releaseRemoteCursor();
     if (hwnd_) {
         HWND h = hwnd_;
         hwnd_ = nullptr;
@@ -81,7 +82,8 @@ void ViewerWindow::registerClass(HINSTANCE hInst) {
     if (registered) return;
     WNDCLASSEXW wc{};
     wc.cbSize = sizeof(wc);
-    wc.style = CS_DBLCLKS;
+    // Redraw everything on resize instead of letting Windows move the old pixels around.
+    wc.style = CS_DBLCLKS | CS_HREDRAW | CS_VREDRAW;
     wc.lpfnWndProc = &ViewerWindow::wndProc;
     wc.hInstance = hInst;
     wc.hIcon = LoadIconW(hInst, MAKEINTRESOURCEW(101));
@@ -133,6 +135,12 @@ bool ViewerWindow::create() {
     cbs.onNotice = [this](const std::wstring& t) {
         if (hwnd_) PostMessageW(hwnd_, kMsgClientNotice, 0, reinterpret_cast<LPARAM>(new std::wstring(t)));
     };
+    cbs.onSessionInfo = [this](const ClientSessionInfo& i) {
+        if (hwnd_) PostMessageW(hwnd_, kMsgClientSessionInfo, 0, reinterpret_cast<LPARAM>(new ClientSessionInfo(i)));
+    };
+    cbs.onCursor = [this](const ClientCursor& c) {
+        if (hwnd_) PostMessageW(hwnd_, kMsgClientCursor, 0, reinterpret_cast<LPARAM>(new ClientCursor(c)));
+    };
     session_->start(std::move(cbs));
     showToast(L"Conectado. Clique na imagem para controlar o computador remoto.", 1, 5000);
     hintUntil_ = net::nowMs() + 12000;
@@ -176,7 +184,43 @@ void ViewerWindow::showToast(const std::wstring& text, int kind, uint64_t durati
     toastKind_ = kind;
     toastUntil_ = net::nowMs() + durationMs;
     statusDirty_ = true;
-    if (hwnd_ && !fullscreen_ && statusRect_.right > statusRect_.left) InvalidateRect(hwnd_, &statusRect_, FALSE);
+    if (!hwnd_) return;
+    if (fullscreen_) InvalidateRect(hwnd_, nullptr, FALSE);
+    else if (statusRect_.right > statusRect_.left) InvalidateRect(hwnd_, &statusRect_, FALSE);
+}
+
+RECT ViewerWindow::fullscreenToastRect(HDC hdc) const {
+    RECT r{};
+    if (!fullscreen_ || toastText_.empty() || net::nowMs() >= toastUntil_) return r;
+    Graphics g(hdc);
+    const int W = int(viewRect_.right - viewRect_.left);
+    const int w = std::min(W, int(theme::measureTextWidth(g, toastText_, S(14), theme::F_REG)) + int(S(40)));
+    r.left = (W - w) / 2;
+    r.right = r.left + w;
+    r.top = int(S(16));
+    r.bottom = r.top + int(S(36));
+    return r;
+}
+
+void ViewerWindow::paintFullscreenToast(HDC hdc, const RECT& r) {
+    const int w = int(r.right - r.left), h = int(r.bottom - r.top);
+    if (w <= 0 || h <= 0) return;
+    HDC mem = CreateCompatibleDC(hdc);
+    HBITMAP bmp = CreateCompatibleBitmap(hdc, w, h);
+    HGDIOBJ old = SelectObject(mem, bmp);
+    {
+        Graphics g(mem);
+        g.SetTextRenderingHint(TextRenderingHintAntiAliasGridFit);
+        SolidBrush bg(theme::col(0x0D1728));
+        g.FillRectangle(&bg, 0, 0, w, h);
+        theme::drawText(g, toastText_, RectF(S(8), 0, float(w) - S(16), float(h)), S(14),
+                        theme::col(toastKind_ == 1 ? 0xD7E2F2 : (toastKind_ == 2 ? 0xFDE68A : 0xFCA5A5)), theme::F_REG, 1, 1, true);
+        g.Flush();
+    }
+    BitBlt(hdc, r.left, r.top, w, h, mem, 0, 0, SRCCOPY);
+    SelectObject(mem, old);
+    DeleteObject(bmp);
+    DeleteDC(mem);
 }
 
 void ViewerWindow::releaseChrome() {
@@ -290,7 +334,7 @@ void ViewerWindow::computeLayout() {
     int sh = fullscreen_ ? 0 : int(S(28));
     toolbarRect_ = { 0, 0, W, th };
     statusRect_ = { 0, H - sh, W, H };
-    viewRect_ = { 0, th, W, std::max(0, H - th - sh) };
+    viewRect_ = { 0, th, W, std::max(th, H - sh) };
     layoutButtons();
     if (frameW_ <= 0 || frameH_ <= 0 || W <= 0 || H <= 0 || viewRect_.bottom <= viewRect_.top) {
         imageRect_ = { 0, 0, 0, 0 };
@@ -308,7 +352,8 @@ void ViewerWindow::computeLayout() {
         int ih = std::max(1, int(llround(frameH_ * sc)));
         if (iw > vw) iw = vw;
         if (ih > vh) ih = vh;
-        imageRect_ = { vx + (vw - iw) / 2, vy + (vh - ih) / 2, iw, ih };
+        const int x = vx + (vw - iw) / 2, y = vy + (vh - ih) / 2;
+        imageRect_ = { x, y, x + iw, y + ih };
         panX_ = panY_ = 0;
         maxScrollX_ = maxScrollY_ = 0;
     } else {
@@ -319,7 +364,7 @@ void ViewerWindow::computeLayout() {
         panY_ = std::clamp(panY_, 0, maxScrollY_);
         int x = vx + (iw < vw ? (vw - iw) / 2 : 0) - panX_;
         int y = vy + (ih < vh ? (vh - ih) / 2 : 0) - panY_;
-        imageRect_ = { x, y, iw, ih };
+        imageRect_ = { x, y, x + iw, y + ih };
     }
     if (!fullscreen_) updateScrollbars();
 }
@@ -442,19 +487,17 @@ void ViewerWindow::paint(HDC hdc) {
     if (W <= 0 || H <= 0) return;
     const uint64_t paintT0 = net::nowUs();
 
+    const RECT toast = fullscreenToastRect(hdc);
+    const int clipState = SaveDC(hdc);
+    if (toast.right > toast.left) ExcludeClipRect(hdc, toast.left, toast.top, toast.right, toast.bottom);
+
     // Viewport background (repainted without flicker; chrome is blitted from cached bitmaps).
     RECT vr = viewRect_;
     {
         // Fill only the letterbox area: painting under the image first caused a dark flash (flicker) on every frame.
         int saved = SaveDC(hdc);
         if (frameW_ > 0 && frameH_ > 0 && imageRect_.right > imageRect_.left && imageRect_.bottom > imageRect_.top && session_) {
-            int iw = 0, ih = 0;
-            if (session_->frameSize(iw, ih) && iw > 0 && ih > 0) {
-                int il = int(imageRect_.left), it = int(imageRect_.top);
-                int ir = fitMode_ ? int(imageRect_.right) : il + iw;
-                int ib = fitMode_ ? int(imageRect_.bottom) : it + ih;
-                ExcludeClipRect(hdc, il, it, ir, ib);
-            }
+            ExcludeClipRect(hdc, imageRect_.left, imageRect_.top, imageRect_.right, imageRect_.bottom);
         }
         HBRUSH vb = CreateSolidBrush(RGB(4, 7, 13));
         FillRect(hdc, &vr, vb);
@@ -473,7 +516,7 @@ void ViewerWindow::paint(HDC hdc) {
             if (sw == dw && sh == dh) {
                 blitDib1to1(hdc, dx, dy, dw, dh, snap->data(), sw, sh);
                 hasFrame = true;
-            } else if (fitMode_) {
+            } else { // also covers a frame of a new size that arrived before the layout was updated
                 // Fast software resampling (AVX2 area/bilinear + up to 4 threads) instead of slow HALFTONE.
                 uint64_t s0 = profile_ ? net::nowUs() : 0;
                 scaledBuf_.resize(size_t(dw) * size_t(dh) * 4);
@@ -481,20 +524,20 @@ void ViewerWindow::paint(HDC hdc) {
                 if (profile_) scaleMs = double(net::nowUs() - s0) / 1000.0;
                 blitDib1to1(hdc, dx, dy, dw, dh, scaledBuf_.data(), dw, dh);
                 hasFrame = true;
-            } else {
-                blitDib1to1(hdc, dx, dy, sw, sh, snap->data(), sw, sh);
-                hasFrame = true;
             }
         }
     }
     if (!hasFrame) {
         Graphics g(hdc);
         g.SetTextRenderingHint(TextRenderingHintAntiAliasGridFit);
-        theme::drawText(g, L"Aguardando a primeira imagem do computador remoto?",
+        theme::drawText(g, L"Aguardando a primeira imagem do computador remoto…",
                         RectF(float(vr.left), float(vr.top), float(vr.right - vr.left), float(vr.bottom - vr.top)),
                         S(15), theme::col(theme::kTextDim), theme::F_REG, 1, 1, false);
         g.Flush();
     }
+
+    RestoreDC(hdc, clipState);
+    if (toast.right > toast.left) paintFullscreenToast(hdc, toast);
 
     if (!fullscreen_) {
         ensureChrome(hdc, W, H);
@@ -602,17 +645,6 @@ LRESULT ViewerWindow::onKeyHook(WPARAM wParam, const KBDLLHOOKSTRUCT& k) {
         }
         return 1;
     }
-    if (vk == VK_ESCAPE && fullscreen_) {
-        if (down) {
-            if (!localDownKeys_.count(vk)) {
-                localDownKeys_.insert(vk);
-                exitFullscreen();
-            }
-        } else {
-            localDownKeys_.erase(vk);
-        }
-        return 1;
-    }
     if (vk == VK_END) {
         bool ctrl = (GetAsyncKeyState(VK_CONTROL) & 0x8000) != 0;
         bool alt = (GetAsyncKeyState(VK_MENU) & 0x8000) != 0;
@@ -620,7 +652,7 @@ LRESULT ViewerWindow::onKeyHook(WPARAM wParam, const KBDLLHOOKSTRUCT& k) {
             if (!localDownKeys_.count(vk)) {
                 localDownKeys_.insert(vk);
                 session_->sendSas();
-                showToast(L"Ctrl+Alt+Del enviado ao computador remoto.", 1, 3500);
+                showToast(L"Ctrl+Alt+Del solicitado ao computador remoto…", 1, 3500);
             }
             return 1;
         }
@@ -628,7 +660,7 @@ LRESULT ViewerWindow::onKeyHook(WPARAM wParam, const KBDLLHOOKSTRUCT& k) {
     }
 
     if (down) {
-        if (keysDown_.count(vk)) return 1; // auto-repeat happens on the host while held
+        // Auto-repeat is forwarded too: Windows never repeats injected keys by itself on the host.
         keysDown_[vk] = KeyInfo{ scan, flags };
         session_->sendKey(vk, scan, proto::KEY_DOWN | flags);
         return 1;
@@ -666,6 +698,7 @@ void ViewerWindow::enterFullscreen() {
                  mi.rcMonitor.right - mi.rcMonitor.left, mi.rcMonitor.bottom - mi.rcMonitor.top,
                  SWP_FRAMECHANGED | SWP_SHOWWINDOW);
     computeLayout();
+    showToast(L"Tela cheia — pressione F11 para sair", 1, 4000);
     InvalidateRect(hwnd_, nullptr, FALSE);
 }
 
@@ -685,8 +718,70 @@ void ViewerWindow::exitFullscreen() {
     SetFocus(hwnd_);
 }
 
+void ViewerWindow::releaseRemoteCursor() {
+    if (remoteCursor_ && remoteCursorOwned_) DestroyIcon(HICON(remoteCursor_));
+    remoteCursor_ = nullptr;
+    remoteCursorOwned_ = false;
+}
+
+bool ViewerWindow::overRemoteImage(int x, int y) const {
+    const POINT pt{ x, y };
+    return PtInRect(&imageRect_, pt) && PtInRect(&viewRect_, pt);
+}
+
+void ViewerWindow::applyRemoteCursor(const ClientCursor& c) {
+    HCURSOR next = nullptr;
+    bool owned = false;
+    if (c.kind == proto::CURSOR_SYSTEM) {
+        next = LoadCursorW(nullptr, MAKEINTRESOURCEW(c.systemId));
+    } else if (c.kind == proto::CURSOR_CUSTOM) {
+        BITMAPINFO bi{};
+        bi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+        bi.bmiHeader.biWidth = c.w;
+        bi.bmiHeader.biHeight = -c.h;
+        bi.bmiHeader.biPlanes = 1;
+        bi.bmiHeader.biBitCount = 32;
+        bi.bmiHeader.biCompression = BI_RGB;
+        void* bits = nullptr;
+        ICONINFO ii{};
+        ii.fIcon = FALSE;
+        ii.xHotspot = DWORD(c.hotX);
+        ii.yHotspot = DWORD(c.hotY);
+        ii.hbmColor = CreateDIBSection(nullptr, &bi, DIB_RGB_COLORS, &bits, nullptr, 0);
+        const std::vector<uint8_t> mask(size_t((c.w + 15) / 16 * 2) * c.h, 0);
+        ii.hbmMask = CreateBitmap(c.w, c.h, 1, 1, mask.data());
+        if (ii.hbmColor && ii.hbmMask) {
+            memcpy(bits, c.bgra.data(), c.bgra.size());
+            next = HCURSOR(CreateIconIndirect(&ii));
+            owned = next != nullptr;
+        }
+        if (ii.hbmColor) DeleteObject(ii.hbmColor);
+        if (ii.hbmMask) DeleteObject(ii.hbmMask);
+    }
+    HCURSOR old = remoteCursorOwned_ ? remoteCursor_ : nullptr;
+    remoteCursor_ = next;
+    remoteCursorOwned_ = owned;
+    POINT pt{};
+    GetCursorPos(&pt);
+    const bool ours = WindowFromPoint(pt) == hwnd_;
+    ScreenToClient(hwnd_, &pt);
+    if (dragging_ || (ours && overRemoteImage(pt.x, pt.y))) SetCursor(next ? next : LoadCursorW(nullptr, IDC_ARROW));
+    if (old) DestroyIcon(HICON(old));
+}
+
+void ViewerWindow::sendLocalClipboard() {
+    clipboardPending_ = false;
+    std::wstring text;
+    if (!clipboardEnabled_ || !theme::getClipboardText(text)) return;
+    if (hasIgnoreClipboard_ && text == ignoreClipboardText_) { hasIgnoreClipboard_ = false; return; }
+    if (text == lastClipboardText_) return;
+    lastClipboardText_ = text;
+    hasIgnoreClipboard_ = false;
+    if (session_ && session_->isAlive()) session_->sendClipboardUtf8(utf8(text));
+}
+
 void ViewerWindow::applyRemoteClipboard(const std::wstring& text) {
-    if (text.empty()) return;
+    if (text.empty() || !clipboardEnabled_) return;
     ignoreClipboardText_ = text;
     hasIgnoreClipboard_ = true;
     lastClipboardText_ = text;
@@ -828,7 +923,7 @@ void ViewerWindow::onToolbarClick(int id) {
         case BTN_FILE: sendFileFlow(); break;
         case BTN_SAS:
             if (session_) session_->sendSas();
-            showToast(L"Ctrl+Alt+Del enviado ao computador remoto.", 1, 3500);
+            showToast(L"Ctrl+Alt+Del solicitado ao computador remoto…", 1, 3500);
             break;
         case BTN_DISC: disconnectFlow(); break;
     }
@@ -930,7 +1025,8 @@ LRESULT ViewerWindow::proc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
         case WM_SIZE: {
             computeLayout();
             toolbarDirty_ = statusDirty_ = true;
-            InvalidateRect(hwnd, nullptr, FALSE);
+            // Paint now: WM_PAINT is starved while the border is being dragged.
+            RedrawWindow(hwnd, nullptr, nullptr, RDW_INVALIDATE | RDW_UPDATENOW);
             return 0;
         }
         case WM_GETMINMAXINFO: {
@@ -951,7 +1047,11 @@ LRESULT ViewerWindow::proc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
         case WM_TIMER: {
             if (wParam == 1) {
                 uint64_t now = net::nowMs();
-                if (!toastText_.empty() && now >= toastUntil_) { toastText_.clear(); statusDirty_ = true; }
+                if (!toastText_.empty() && now >= toastUntil_) {
+                    toastText_.clear();
+                    statusDirty_ = true;
+                    if (fullscreen_) InvalidateRect(hwnd, nullptr, FALSE);
+                }
                 if (fullscreen_) break;
                 // Refresh cached chrome: status bar 4x/s (fps, mbps, toast timer) and toolbar 1x/s (latency).
                 statusDirty_ = true;
@@ -967,6 +1067,7 @@ LRESULT ViewerWindow::proc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
                 uninstallHook();
             } else {
                 if (!hookSuspended_ && hwnd == hwnd_) installHook();
+                if (clipboardPending_ && !closing_) sendLocalClipboard();
             }
             return 0;
         }
@@ -987,11 +1088,26 @@ LRESULT ViewerWindow::proc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
             handleRemoteClosed(reason);
             return 0;
         }
+        case kMsgClientCursor: {
+            std::unique_ptr<ClientCursor> c(reinterpret_cast<ClientCursor*>(lParam));
+            if (!closing_) applyRemoteCursor(*c);
+            return 0;
+        }
+        case kMsgClientSessionInfo: {
+            std::unique_ptr<ClientSessionInfo> i(reinterpret_cast<ClientSessionInfo*>(lParam));
+            if (closing_) return 0;
+            info_ = *i;
+            showToast(L"A tela do computador remoto mudou; imagem reajustada.", 1, 3500);
+            computeLayout();
+            toolbarDirty_ = true;
+            InvalidateRect(hwnd, nullptr, FALSE);
+            return 0;
+        }
         case kMsgClientNotice: {
             auto* p = reinterpret_cast<std::wstring*>(lParam);
             std::wstring text = *p;
             delete p;
-            if (!closing_) { showToast(text, 1, 5000); if (logFn_) logFn_(text); }
+            if (!closing_) { showToast(text, 2, 7000); if (logFn_) logFn_(text); }
             return 0;
         }
         case kMsgClientTransfer: {
@@ -1015,13 +1131,9 @@ LRESULT ViewerWindow::proc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
         }
         case WM_CLIPBOARDUPDATE: {
             if (closing_) return 0;
-            std::wstring text;
-            if (!theme::getClipboardText(text)) return 0;
-            if (hasIgnoreClipboard_ && text == ignoreClipboardText_) { hasIgnoreClipboard_ = false; return 0; }
-            if (text == lastClipboardText_) return 0;
-            lastClipboardText_ = text;
-            hasIgnoreClipboard_ = false;
-            if (session_ && session_->isAlive()) session_->sendClipboardUtf8(utf8(text));
+            // What is copied in other programs only leaves this PC when the user goes back to the remote window.
+            if (GetForegroundWindow() == hwnd) sendLocalClipboard();
+            else clipboardPending_ = true;
             return 0;
         }
         case WM_DROPFILES: {
@@ -1145,7 +1257,8 @@ LRESULT ViewerWindow::proc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
                 GetCursorPos(&pt);
                 ScreenToClient(hwnd, &pt);
                 bool hand = !fullscreen_ && hitButton(pt.x, pt.y);
-                SetCursor(LoadCursorW(nullptr, hand ? IDC_HAND : IDC_ARROW));
+                if (!hand && remoteCursor_ && overRemoteImage(pt.x, pt.y)) SetCursor(remoteCursor_);
+                else SetCursor(LoadCursorW(nullptr, hand ? IDC_HAND : IDC_ARROW));
                 return TRUE;
             }
             break;
@@ -1164,11 +1277,15 @@ LRESULT ViewerWindow::proc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
             closeSession();
             // Drain queued callback payloads for this window so they do not leak.
             MSG m;
-            while (PeekMessageW(&m, hwnd, kMsgClientFrame, kMsgClientNotice, PM_REMOVE)) {
+            while (PeekMessageW(&m, hwnd, kMsgClientFrame, kMsgClientSessionInfo, PM_REMOVE)) {
                 if (m.message == kMsgClientClipboard || m.message == kMsgClientClosed || m.message == kMsgClientNotice)
                     delete reinterpret_cast<std::wstring*>(m.lParam);
                 else if (m.message == kMsgClientTransfer)
                     delete reinterpret_cast<ClientTransferEvent*>(m.lParam);
+                else if (m.message == kMsgClientCursor)
+                    delete reinterpret_cast<ClientCursor*>(m.lParam);
+                else if (m.message == kMsgClientSessionInfo)
+                    delete reinterpret_cast<ClientSessionInfo*>(m.lParam);
             }
             SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
             hwnd_ = nullptr;

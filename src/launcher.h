@@ -30,7 +30,7 @@ private:
         H_NAV_HOST, H_NAV_CLIENT,
         H_HOST_START, H_HOST_DISCONNECT, H_HOST_SEND_FILE,
         H_HOST_COPY_PASS, H_HOST_REGEN_PASS, H_HOST_IP,
-        H_HOST_TOGGLE_APPROVAL, H_HOST_TOGGLE_BLOCK, H_HOST_MONITOR, H_HOST_FPS, H_HOST_FIREWALL, H_HOST_ADMIN, H_HOST_RDP,
+        H_HOST_TOGGLE_APPROVAL, H_HOST_TOGGLE_BLOCK, H_HOST_TOGGLE_CLIPBOARD, H_HOST_MONITOR, H_HOST_FPS, H_HOST_FIREWALL, H_HOST_ADMIN, H_HOST_RDP,
         H_CLIENT_CONNECT, H_CLIENT_REMEMBER, H_CLIENT_SHOWPASS,
         H_COUNT
     };
@@ -90,6 +90,8 @@ private:
     void chooseHostFps();
     void toggleApproval();
     void toggleBlockInput();
+    void toggleClipboard();
+    void toggleKeepAwake();
     void freeFirewall();
     void elevate();
     void doConnect();

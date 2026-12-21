@@ -28,7 +28,7 @@ enum HandshakeStatus : uint16_t {
 // Message types carried inside the encrypted channel.
 enum MsgType : uint16_t {
     MSG_CLIENT_HELLO = 1,   // C->S : name string, version
-    MSG_SESSION_INFO = 2,   // S->C : hostName, targets, currentTarget, fps, flags
+    MSG_SESSION_INFO = 2,   // S->C : hostName, targets, currentTarget, fps, flags (sent again when the host monitors change)
     MSG_REQUEST_TARGET = 3, // C->S : u16 targetIndex
     MSG_VIDEO_FRAME = 4,    // S->C
     MSG_MOUSE = 5,          // C->S
@@ -46,12 +46,21 @@ enum MsgType : uint16_t {
     MSG_VIDEO_H264 = 17,    // S->C : u32 frameId, u32 w, u32 h, u32 codedW, u32 codedH, u16 target, u8 flags, u8 0, Annex-B access unit
     MSG_FRAME_ACK = 18,     // C->S : u32 frameId (sent on receipt; drives congestion control)
     MSG_REQUEST_KEYFRAME = 19, // C->S : decoder (re)started and needs an IDR frame
+    MSG_CURSOR = 20,        // S->C : u8 CursorKind, then u16 system cursor id, or u16 w, h, hotX, hotY + w*h BGRA
 };
 
 // Capabilities appended by the client to MSG_CLIENT_HELLO (u32 after the version). Older servers ignore them.
 enum ClientCaps : uint32_t {
     CAP_H264 = 1,
+    CAP_CURSOR = 2, // understands MSG_CURSOR
 };
+
+enum CursorKind : uint8_t {
+    CURSOR_DEFAULT = 0, // arrow (also used when the host hides its pointer)
+    CURSOR_SYSTEM = 1,  // standard IDC_* cursor, drawn with the client's own cursor scheme
+    CURSOR_CUSTOM = 2,  // application bitmap
+};
+constexpr int kMaxCursorSize = 256;
 
 // Flags of MSG_VIDEO_H264.
 enum H264FrameFlags : uint8_t {

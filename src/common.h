@@ -37,6 +37,8 @@ struct Config {
     bool blockLocalInput = false;
     bool autoStartServer = true;
     bool rememberClientPassword = false;
+    bool clipboardSync = true;
+    bool keepAwake = true;
     std::string hostPassword;
     std::string lastHost;
     int lastPort = 47890;

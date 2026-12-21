@@ -95,13 +95,23 @@ bool injectKey(uint16_t vk, uint16_t scan, uint32_t flags) {
 
 typedef void (WINAPI *SendSASFn)(BOOL);
 bool sendSas() {
-    HMODULE mod = LoadLibraryW(L"wtsapi32.dll");
+    DWORD policy = 0, size = sizeof(policy); // bit 0: services, bit 1: UIAccess programs
+    RegGetValueW(HKEY_LOCAL_MACHINE, L"SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Policies\\System",
+                 L"SoftwareSASGeneration", RRF_RT_REG_DWORD, nullptr, &policy, &size);
+    if (!(policy & 2)) return false;
+    HANDLE token = nullptr;
+    DWORD uiAccess = 0, got = 0;
+    if (OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &token)) {
+        GetTokenInformation(token, TokenUIAccess, &uiAccess, sizeof(uiAccess), &got);
+        CloseHandle(token);
+    }
+    if (!uiAccess) return false;
+    HMODULE mod = LoadLibraryExW(L"sas.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
     if (!mod) return false;
     auto fn = reinterpret_cast<SendSASFn>(reinterpret_cast<void*>(GetProcAddress(mod, "SendSAS")));
-    bool ok = false;
-    if (fn) { fn(FALSE); ok = true; }
+    if (fn) fn(TRUE);
     FreeLibrary(mod);
-    return ok;
+    return fn != nullptr;
 }
 
 static LRESULT CALLBACK kbHookProc(int code, WPARAM wParam, LPARAM lParam) {

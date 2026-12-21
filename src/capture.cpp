@@ -1,4 +1,5 @@
 #include "capture.h"
+#include "protocol.h"
 #include <d3d11.h>
 #include <dxgi1_2.h>
 #include <algorithm>
@@ -6,6 +7,7 @@
 #include <cstdio>
 #include <cstring>
 #include <iterator>
+#include <mutex>
 
 // ------------------------------- Monitors -------------------------------
 
@@ -23,7 +25,25 @@ static BOOL CALLBACK enumMonProc(HMONITOR hmon, HDC, LPRECT, LPARAM lp) {
     return TRUE;
 }
 
+static std::mutex g_testMonitorsMx;
+static std::vector<MonitorDesc> g_testMonitors;
+
+void setMonitorsForTest(const std::vector<MonitorDesc>& monitors) {
+    std::lock_guard<std::mutex> lk(g_testMonitorsMx);
+    g_testMonitors = monitors;
+}
+
+bool sameTargets(const std::vector<CaptureTarget>& a, const std::vector<CaptureTarget>& b) {
+    return std::equal(a.begin(), a.end(), b.begin(), b.end(), [](const CaptureTarget& x, const CaptureTarget& y) {
+        return x.monitorIndex == y.monitorIndex && x.device == y.device && x.label == y.label && EqualRect(&x.rect, &y.rect);
+    });
+}
+
 std::vector<MonitorDesc> enumerateMonitors() {
+    {
+        std::lock_guard<std::mutex> lk(g_testMonitorsMx);
+        if (!g_testMonitors.empty()) return g_testMonitors;
+    }
     std::vector<MonitorDesc> list;
     EnumDisplayMonitors(nullptr, nullptr, enumMonProc, reinterpret_cast<LPARAM>(&list));
     std::sort(list.begin(), list.end(), [](const MonitorDesc& a, const MonitorDesc& b) {
@@ -55,6 +75,7 @@ std::vector<CaptureTarget> buildCaptureTargets(const std::vector<MonitorDesc>& m
         t.monitorIndex = int(i);
         t.rect = monitors[i].rect;
         t.label = monitors[i].label;
+        t.device = monitors[i].device;
         targets.push_back(t);
     }
     if (monitors.size() > 1) {
@@ -89,6 +110,86 @@ int targetIndexForMonitorConfig(const std::vector<CaptureTarget>& targets, int c
     }
     for (size_t i = 0; i < targets.size(); ++i) if (targets[i].monitorIndex == configMonitor) return int(i);
     return 0;
+}
+
+// ------------------------------- Mouse pointer -------------------------------
+
+static bool readCursorBitmap(HCURSOR cur, CursorShape& out) {
+    ICONINFO ii{};
+    if (!GetIconInfo(cur, &ii)) return false;
+    bool ok = false;
+    BITMAP bm{};
+    HBITMAP src = ii.hbmColor ? ii.hbmColor : ii.hbmMask;
+    if (src && GetObjectW(src, sizeof(bm), &bm) == sizeof(bm)) {
+        const int w = bm.bmWidth, fullH = bm.bmHeight;
+        const int h = ii.hbmColor ? fullH : fullH / 2; // monochrome cursors stack the AND and XOR masks
+        if (w > 0 && h > 0 && w <= proto::kMaxCursorSize && h <= proto::kMaxCursorSize) {
+            HDC dc = GetDC(nullptr);
+            auto read = [&](HBITMAP b, int rows, std::vector<uint8_t>& px) {
+                BITMAPINFO bi{};
+                bi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+                bi.bmiHeader.biWidth = w;
+                bi.bmiHeader.biHeight = -rows;
+                bi.bmiHeader.biPlanes = 1;
+                bi.bmiHeader.biBitCount = 32;
+                bi.bmiHeader.biCompression = BI_RGB;
+                px.assign(size_t(w) * rows * 4, 0);
+                return GetDIBits(dc, b, 0, UINT(rows), px.data(), &bi, DIB_RGB_COLORS) == rows;
+            };
+            std::vector<uint8_t> mask;
+            const size_t n = size_t(w) * h;
+            if (ii.hbmColor) {
+                ok = read(ii.hbmColor, h, out.bgra);
+                bool hasAlpha = false;
+                for (size_t i = 0; ok && i < n && !hasAlpha; ++i) hasAlpha = out.bgra[i * 4 + 3] != 0;
+                if (ok && !hasAlpha) {
+                    ok = read(ii.hbmMask, h, mask);
+                    for (size_t i = 0; ok && i < n; ++i) out.bgra[i * 4 + 3] = mask[i * 4] ? 0 : 255;
+                }
+            } else if (read(ii.hbmMask, h * 2, mask)) {
+                ok = true;
+                out.bgra.assign(n * 4, 0);
+                for (size_t i = 0; i < n; ++i) {
+                    const bool a = mask[i * 4] != 0, x = mask[(n + i) * 4] != 0;
+                    uint8_t* p = out.bgra.data() + i * 4;
+                    if (a && !x) continue; // transparent
+                    p[0] = p[1] = p[2] = (!a && x) ? 255 : 0; // "invert screen" pixels become black
+                    p[3] = 255;
+                }
+            }
+            ReleaseDC(nullptr, dc);
+            out.w = w; out.h = h;
+            out.hotX = std::clamp(int(ii.xHotspot), 0, w - 1);
+            out.hotY = std::clamp(int(ii.yHotspot), 0, h - 1);
+        }
+    }
+    if (ii.hbmColor) DeleteObject(ii.hbmColor);
+    if (ii.hbmMask) DeleteObject(ii.hbmMask);
+    return ok;
+}
+
+bool pollCursorShape(HCURSOR& lastHandle, bool& haveLast, CursorShape& out) {
+    CURSORINFO ci{};
+    ci.cbSize = sizeof(ci);
+    if (!GetCursorInfo(&ci)) return false; // e.g. secure desktop: keep the current shape
+    // A hidden pointer is reported as "default": hosts without a physical mouse hide it all the time.
+    HCURSOR cur = (ci.flags & CURSOR_SHOWING) ? ci.hCursor : nullptr;
+    if (haveLast && cur == lastHandle) return false;
+    haveLast = true;
+    lastHandle = cur;
+    out = CursorShape{};
+    if (!cur) return true;
+    static const WORD ids[] = { 32512, 32513, 32514, 32515, 32516, 32642, 32643, 32644, 32645, 32646, 32648, 32649, 32650, 32651 };
+    for (WORD id : ids) {
+        if (LoadCursorW(nullptr, MAKEINTRESOURCEW(id)) == cur) { // system cursors share one handle across processes
+            out.kind = proto::CURSOR_SYSTEM;
+            out.systemId = id;
+            return true;
+        }
+    }
+    if (readCursorBitmap(cur, out)) out.kind = proto::CURSOR_CUSTOM;
+    else out = CursorShape{};
+    return true;
 }
 
 // ------------------------------- DXGI Desktop Duplication -------------------------------

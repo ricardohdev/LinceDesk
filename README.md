@@ -21,14 +21,17 @@ O LinceDesk detecta quando foi iniciado dentro de uma sessão RDP/fora do consol
 
 - **Host + cliente no mesmo executável**: aba *Este computador* (servidor) e *Acessar computador* (cliente).
 - **Captura DXGI Desktop Duplication** com fallback automático para **GDI BitBlt**; tenta todos os adaptadores que expõem a tela e volta a tentar DXGI periodicamente se cair para GDI.
-- **Vídeo por blocos 64×64**: apenas regiões alteradas são enviadas, comprimidas com **LZ4** (codificação paralela em até 4 threads em quadros com muitas regiões alteradas).
+- **Vídeo H.264** (Media Foundation, codificação por software) com ajuste automático de bitrate conforme a rede; telas acima de 1080p são reduzidas para 1080p na transmissão.
+- **Modo compatível por blocos 64×64** (quando o H.264 não está disponível): apenas regiões alteradas são enviadas, comprimidas com **LZ4** (codificação paralela em até 4 threads em quadros com muitas regiões alteradas).
 - **Ritmo de quadros configurável**: 15, 24, 30 ou 60 fps (padrão 60 fps), com temporização em microssegundos para não haver deriva contra telas de 60 Hz.
 - **Cliente rápido**: escalonamento por software com **AVX2** (média por área ao reduzir, bilinear ao ampliar) + SSE4.1/fallback escalar, em até 4 threads; barras de ferramentas e status em cache; buffer de quadro com snapshots imutáveis (o thread de recepção nunca espera a pintura).
 - **Mouse e teclado completos**: botões, roda, botões laterais, teclas modificadoras e atalhos (`Alt+Tab`, tecla Windows etc.) capturados por hook de teclado.
-- **Atalhos locais no visualizador**: `F11` tela cheia, `Esc` sai da tela cheia, `Ctrl+Alt+End` envia `Ctrl+Alt+Del` ao host.
+- **Atalhos locais no visualizador**: `F11` entra e sai da tela cheia (o `Esc` vai para o computador remoto), `Ctrl+Alt+End` pede `Ctrl+Alt+Del` ao host (veja *Limitações*).
 - **Criptografia AES-256-GCM** via Windows CNG/BCrypt (acelerada por AES-NI) em cada registro, com nonce e AAD por sequência; autenticação mútua com **PBKDF2-HMAC-SHA256** (120.000 iterações).
 - **Proteções do host**: senha aleatória de 12 caracteres (protegida com DPAPI no disco; alterar a senha em execução passa a valer imediatamente), bloqueio temporário após 5 tentativas erradas, confirmação opcional de cada conexão e bloqueio de teclado/mouse locais durante a sessão (saída de emergência: `Ctrl+Alt+F12`).
-- **Área de transferência**: sincronização de texto nos dois sentidos.
+- **Ponteiro do mouse** com o formato do computador remoto (texto, redimensionar, mão etc.).
+- **Área de transferência**: sincronização de texto nos dois sentidos, com opção de desligar. O que você copia em outros programas só é enviado quando você volta à janela remota, e conteúdo marcado como privado por gerenciadores de senhas nunca é enviado.
+- **Acompanha a tela do host**: se a resolução mudar ou um monitor for desligado/conectado durante a sessão, a imagem se reajusta sozinha.
 - **Transferência de arquivos** nos dois sentidos, com progresso em `Downloads\LinceDesk`; no visualizador também é possível arrastar e soltar arquivos.
 - **Múltiplos monitores**: o host escolhe a tela monitorada e o cliente pode alternar entre elas na barra de ferramentas. *Todos os monitores* usa captura GDI (uma duplicação DXGI por monitor está no roadmap).
 - **Bandeja do sistema**, início automático do servidor, liberação de firewall com um clique (UAC) e opção de reiniciar como administrador.
@@ -40,13 +43,14 @@ O LinceDesk detecta quando foi iniciado dentro de uma sessão RDP/fora do consol
 2. Confira se a janela **Este computador** **não** mostra o aviso amarelo de sessão RDP. Copie o endereço IP, a porta (padrão `47890`) e a senha.
 3. No **outro computador** da mesma rede, abra `LinceDesk.exe`, vá em **Acessar computador**, informe endereço, porta e senha e clique em **Conectar**.
 4. Use o computador remoto normalmente. O visualizador captura o teclado quando está em foco; clique na imagem para focar.
-5. Se o Firewall do Windows perguntar, permita o acesso. O botão **Liberar firewall** cria a regra de entrada automaticamente (requer administrador).
+5. Se o Firewall do Windows perguntar, permita o acesso. O botão **Liberar firewall** cria a regra de entrada só para o LinceDesk (requer administrador) e deixa escolher entre redes privadas, qualquer rede local ou qualquer origem (VPN).
 
 Dicas:
 
 - Fechar a janela do host (X) minimiza para a bandeja enquanto o servidor está ativo. Para encerrar de verdade, use o menu da bandeja → **Sair**.
+- Com o servidor ativo, o PC não dorme. Para mudar isso, desmarque **Manter este PC acordado** no menu da bandeja (dormindo, ele não aceita conexões).
 - **Gerar nova** troca a senha na hora, sem reiniciar o servidor.
-- Na janela remota: `F11` alterna tela cheia, `Ctrl+Alt+End` envia `Ctrl+Alt+Del`, **Enviar** (ou arrastar arquivos) transfere arquivos.
+- Na janela remota: `F11` alterna tela cheia, **Enviar** (ou arrastar arquivos) transfere arquivos.
 
 ## Atualizações
 
@@ -93,6 +97,8 @@ O LinceDesk não transfere nenhuma informação para outros sistemas de rede, a 
 - Registro: `[len u32][tipo u16][flags u16][ciphertext][tag 16]`; nonce = prefixo(4) || sequência(8) e AAD = cabeçalho(8) || sequência(8).
 - Senha do host e senha de cliente opcional são gravadas com DPAPI (`CryptProtectData`) em `%APPDATA%\LinceDesk\config.ini`.
 - Bloqueio de 30 s após 5 tentativas de senha erradas por IP.
+- Conexões sem senha válida não ocupam a sessão, têm 9 s no total para se autenticar e são limitadas a 8 por IP.
+- Na confirmação opcional, recusar é o padrão e a falta de resposta recusa após 30 s.
 
 > As primitivas são padrão e o AES-GCM é executado pelo CNG do Windows, mas o protocolo não passou por auditoria externa. Para exposição direta à internet, use uma VPN.
 
@@ -131,12 +137,12 @@ make test     # testes de núcleo/criptografia e integração ponta a ponta
 
 ## Limitações conhecidas / roadmap
 
-- [ ] Captura H.264 por hardware (Media Foundation) para movimento de tela inteira em Wi-Fi/rede 100 Mbps.
+- [ ] Codificação H.264 por hardware (Quick Sync/NVENC/AMF) para movimento de tela inteira em Wi-Fi/rede 100 Mbps.
 - [ ] Apresentação por Direct3D 11 (swapchain flip) no visualizador.
 - [ ] Duplicação DXGI por monitor para o modo *Todos os monitores*.
 - [ ] Repasse de regiões sujas do DXGI (`GetFrameDirtyRects`) para evitar recalcular hash de toda a tela.
 - [ ] Captura da tela de bloqueio/desktop seguro (UAC) não é suportada; o host precisa estar desbloqueado.
-- [ ] `Ctrl+Alt+Del` usa `SendSAS` e pode ser limitado por política do Windows.
+- [ ] `Ctrl+Alt+Del` só é aceito pelo Windows vindo de um serviço ou programa com UIAccess; até lá, o LinceDesk avisa que não está disponível. Use `Ctrl+Shift+Esc` para o Gerenciador de Tarefas.
 - [ ] Sessão única por host, apenas IPv4/LAN (sem NAT traversal), sem áudio/chat/pastas.
 
 ## Licença

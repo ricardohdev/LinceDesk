@@ -48,6 +48,12 @@ jobs:
         shell: cmd
         run: build.bat
 
+      - name: Tests
+        shell: cmd
+        run: |
+          set "PATH=%W64DEVKIT%\bin;%PATH%"
+          make -j4 tests/test_core.exe tests/test_h264.exe tests/test_integration.exe && make test
+
       - name: Upload unsigned executable
         id: upload-unsigned
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2

@@ -29,12 +29,21 @@ struct ClientSessionInfo {
     int tileSize = 64;
 };
 
+struct ClientCursor {
+    uint8_t kind = 0; // proto::CursorKind
+    uint16_t systemId = 0;
+    int w = 0, h = 0, hotX = 0, hotY = 0;
+    std::vector<uint8_t> bgra;
+};
+
 struct ClientCallbacks {
     std::function<void()> onFrame;
     std::function<void(const std::wstring&)> onClipboard;
     std::function<void(const std::wstring&)> onClosed;
     std::function<void(const ClientTransferEvent&)> onTransfer;
     std::function<void(const std::wstring&)> onNotice;
+    std::function<void(const ClientSessionInfo&)> onSessionInfo; // host monitors changed
+    std::function<void(const ClientCursor&)> onCursor;
 };
 
 class ClientSession {
@@ -51,7 +60,6 @@ public:
     void start(ClientCallbacks callbacks);
     void close();
     bool isAlive() const { return alive_.load(); }
-    const ClientSessionInfo& info() const { return info_; }
 
     // Outgoing controls (thread-safe).
     void requestTarget(int idx);
@@ -71,6 +79,7 @@ public:
 
 private:
     void rxLoop();
+    static bool parseSessionInfo(const std::vector<uint8_t>& payload, ClientSessionInfo& info);
     void senderLoop();
     void handleMessage(uint16_t type, std::vector<uint8_t>& payload, bool& keepGoing);
     bool applyFrame(std::vector<uint8_t>& payload);
@@ -85,7 +94,8 @@ private:
 
     SOCKET sock_ = INVALID_SOCKET;
     net::EncryptedChannel channel_;
-    ClientSessionInfo info_;
+    ClientSessionInfo info_; // receive thread after start()
+    std::atomic<int> targetCount_{0};
     ClientCallbacks cb_;
     std::atomic<bool> alive_{false};
     std::atomic<bool> closing_{false};
@@ -137,5 +147,4 @@ private:
     std::deque<std::shared_ptr<OutJob>> outQueue_;
     std::atomic<uint32_t> nextFileId_{1};
     void handleAccept(uint32_t id, uint8_t status);
-    void sendJob(const std::shared_ptr<OutJob>& job);
 };

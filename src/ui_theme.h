@@ -55,7 +55,9 @@ float measureTextWidth(Gdiplus::Graphics& g, const std::wstring& text, float px,
 bool getClipboardText(std::wstring& out);
 bool setClipboardText(const std::wstring& text);
 bool pickFileDialog(HWND owner, std::wstring& path);
-bool ensureFirewallRule(uint16_t port, std::wstring& message);
+enum class FirewallScope { PrivateLan, AnyLan, Anywhere };
+// Allows inbound TCP on port for this executable only (UAC prompt).
+bool ensureFirewallRule(uint16_t port, FirewallScope scope, std::wstring& message);
 void enableDpiAwareness();
 UINT getWindowDpi(HWND hwnd);
 std::wstring ellipsize(const std::wstring& s, size_t maxChars);

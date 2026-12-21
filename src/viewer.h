@@ -21,6 +21,7 @@ public:
     static void registerClass(HINSTANCE hInst);
     bool create();
     HWND hwnd() const { return hwnd_; }
+    void setClipboardEnabled(bool v) { clipboardEnabled_ = v; }
 
     // Low-level keyboard hook target (single active viewer).
     static ViewerWindow* g_hookViewer;
@@ -72,6 +73,12 @@ private:
     void setDarkTitleBar();
     void updateScrollbars();
     void applyRemoteClipboard(const std::wstring& text);
+    void sendLocalClipboard();
+    void applyRemoteCursor(const ClientCursor& c);
+    void releaseRemoteCursor();
+    bool overRemoteImage(int x, int y) const;
+    void paintFullscreenToast(HDC hdc, const RECT& r);
+    RECT fullscreenToastRect(HDC hdc) const; // empty when there is nothing to show
 
     HINSTANCE hInst_ = nullptr;
     HWND owner_ = nullptr;
@@ -127,6 +134,12 @@ private:
     bool hasIgnoreClipboard_ = false;
     std::wstring ignoreClipboardText_;
     std::wstring lastClipboardText_;
+    bool clipboardEnabled_ = true;
+    bool clipboardPending_ = false; // copied while another window was active; sent when the user comes back
+
+    // Pointer shape reported by the host (nullptr = arrow)
+    HCURSOR remoteCursor_ = nullptr;
+    bool remoteCursorOwned_ = false;
 
     // Status / toasts
     std::wstring transferText_;

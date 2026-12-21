@@ -38,7 +38,7 @@ tests/test_h264.exe: tests/test_h264.cpp src/h264.cpp
 	$(CXX) $(CXXFLAGS) -static -static-libgcc -static-libstdc++ tests/test_h264.cpp src/h264.cpp -o $@ -lmfplat -lmfuuid -lole32 -loleaut32 -luuid
 
 clean:
-	rm -rf build build-noupdate dist/LinceDesk.exe dist/LinceDesk-sem-atualizador.exe tests/test_core.exe tests/test_updater.exe tests/test_integration.exe
+	rm -rf build dist/LinceDesk.exe tests/test_core.exe tests/test_h264.exe tests/test_integration.exe
 
 -include $(OBJS:.o=.d)
 

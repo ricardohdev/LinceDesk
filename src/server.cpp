@@ -12,10 +12,14 @@
 #include <cstdio>
 #include <cstring>
 #include <mmsystem.h>
+#include <commctrl.h>
 
 namespace {
 
-constexpr DWORD kHandshakeTimeoutMs = 9000;
+constexpr DWORD kHandshakeTimeoutMs = 9000; // whole unauthenticated phase, not per read
+constexpr int kMaxPreAuthPerIp = 8;
+constexpr int kMaxPreAuthTotal = 32;
+constexpr int kApprovalSeconds = 30;
 constexpr DWORD kSessionRecvTimeoutMs = 35000;
 constexpr DWORD kSessionSendTimeoutMs = 20000;
 
@@ -141,10 +145,14 @@ public:
     int latencyMs() const { return rttMs_.load(); }
     uint64_t startMs() const { return startMs_; }
     int targetIndex() const { return targetIndex_.load(); }
-    const std::vector<CaptureTarget>& targets() const { return targets_; }
+    size_t targetCount() const { std::lock_guard<std::mutex> lk(targetsMx_); return targets_.size(); }
+    std::wstring targetLabel(int idx) const {
+        std::lock_guard<std::mutex> lk(targetsMx_);
+        return idx >= 0 && idx < int(targets_.size()) ? targets_[size_t(idx)].label : L"";
+    }
 
     bool sendClipboardUtf8(const std::string& text) {
-        if (!alive_) return false;
+        if (!alive_ || !server_->clipboard_.load()) return false;
         if (text.size() > proto::kMaxClipboard) return false;
         return channel_.sendMsg(proto::MSG_CLIPBOARD, reinterpret_cast<const uint8_t*>(text.data()), uint32_t(text.size()));
     }
@@ -187,6 +195,7 @@ private:
     bool sendSessionInfo() {
         net::ByteWriter w;
         w.str(getComputerNameUtf8());
+        std::lock_guard<std::mutex> lk(targetsMx_);
         w.u16(uint16_t(targets_.size()));
         for (const auto& t : targets_) {
             w.str(utf8(t.label));
@@ -195,14 +204,55 @@ private:
         }
         w.u16(uint16_t(targetIndex_.load()));
         w.u16(uint16_t(fps_));
-        uint32_t flags = proto::SF_CLIPBOARD | proto::SF_FILES;
+        uint32_t flags = proto::SF_FILES;
+        if (server_->clipboard_.load()) flags |= proto::SF_CLIPBOARD;
         if (clientCaps_ & proto::CAP_H264) flags |= proto::SF_H264;
         w.u32(flags);
         w.u16(uint16_t(proto::kTileSize));
         return channel_.sendMsg(proto::MSG_SESSION_INFO, w.vec());
     }
 
+    // Follows resolution changes and monitors being switched off or plugged in during the session.
+    void checkMonitors() {
+        std::vector<CaptureTarget> fresh;
+        int initial = 0;
+        server_->refreshTargets(fresh, initial);
+        if (fresh.empty()) return;
+        std::wstring label;
+        {
+            std::lock_guard<std::mutex> lk(targetsMx_);
+            if (sameTargets(fresh, targets_)) return;
+            const int cur = std::clamp(targetIndex_.load(), 0, int(targets_.size()) - 1);
+            const CaptureTarget old = targets_[size_t(cur)];
+            int next = std::clamp(initial, 0, int(fresh.size()) - 1);
+            for (size_t i = 0; i < fresh.size(); ++i) {
+                if (fresh[i].device == old.device && (fresh[i].monitorIndex == -1) == (old.monitorIndex == -1)) { next = int(i); break; }
+            }
+            targets_ = std::move(fresh);
+            targetIndex_ = next;
+            label = targets_[size_t(next)].label;
+            ++targetsGen_;
+        }
+        log(0, L"Monitores alterados; capturando agora: " + label);
+        sendSessionInfo();
+    }
+
+    void sendCursorIfChanged() {
+        CursorShape c;
+        if (!pollCursorShape(lastCursor_, haveCursor_, c)) return;
+        net::ByteWriter w;
+        w.u8(c.kind);
+        if (c.kind == proto::CURSOR_SYSTEM) {
+            w.u16(c.systemId);
+        } else if (c.kind == proto::CURSOR_CUSTOM) {
+            w.u16(uint16_t(c.w)); w.u16(uint16_t(c.h)); w.u16(uint16_t(c.hotX)); w.u16(uint16_t(c.hotY));
+            w.bytes(c.bgra.data(), c.bgra.size());
+        }
+        channel_.sendMsg(proto::MSG_CURSOR, w.vec());
+    }
+
     RECT currentTargetRect() const {
+        std::lock_guard<std::mutex> lk(targetsMx_);
         int idx = targetIndex_.load();
         if (idx < 0 || idx >= int(targets_.size())) idx = 0;
         return targets_[idx].rect;
@@ -252,7 +302,7 @@ private:
                 return true;
             }
             case proto::MSG_CLIPBOARD: {
-                if (payload.size() > proto::kMaxClipboard) return true;
+                if (payload.size() > proto::kMaxClipboard || !server_->clipboard_.load()) return true;
                 ServerEvent ev;
                 ev.type = ServerEventType::IncomingClipboard;
                 ev.text = wide(std::string(reinterpret_cast<const char*>(payload.data()), payload.size()));
@@ -262,12 +312,12 @@ private:
             case proto::MSG_REQUEST_TARGET: {
                 uint16_t idx = 0;
                 if (!r.u16(idx)) return false;
-                if (idx < targets_.size() && idx != targetIndex_.load()) {
+                if (idx < targetCount() && idx != targetIndex_.load()) {
                     targetIndex_ = idx;
                     forceFull_ = true;
                     ServerEvent ev;
                     ev.type = ServerEventType::TargetChanged;
-                    ev.text = targets_[idx].label;
+                    ev.text = targetLabel(idx);
                     ev.cur = idx;
                     server_->postEvent(std::move(ev));
                 }
@@ -322,8 +372,13 @@ private:
                 forceFull_ = true;
                 return true;
             case proto::MSG_SAS:
-                input::sendSas();
-                log(0, L"Ctrl+Alt+Del solicitado pelo cliente.");
+                if (input::sendSas()) {
+                    log(0, L"Ctrl+Alt+Del enviado a pedido do cliente.");
+                } else {
+                    log(2, L"Ctrl+Alt+Del pedido pelo cliente, mas o Windows não permite neste modo.");
+                    std::string t = utf8(L"O Windows remoto não permite Ctrl+Alt+Del por aqui. Para o Gerenciador de Tarefas, use Ctrl+Shift+Esc.");
+                    channel_.sendMsg(proto::MSG_NOTIFY, reinterpret_cast<const uint8_t*>(t.data()), uint32_t(t.size()));
+                }
                 return true;
             case proto::MSG_DISCONNECT:
                 return false;
@@ -347,7 +402,7 @@ private:
     }
 
     void handleIncomingOffer(uint32_t id, uint64_t size, const std::string& nameUtf8) {
-        if (size > (1ull << 42)) { sendFileAccept(id, 1); return; }
+        if (size > (1ull << 42) || incoming_.count(id)) { sendFileAccept(id, 1); return; }
         std::wstring name = sanitizeFileName(wide(nameUtf8));
         std::wstring dir = getReceivedDir();
         std::wstring finalPath = makeUniquePath(dir, name);
@@ -573,6 +628,8 @@ private:
         ScreenCapturer cap;
         const int TS = proto::kTileSize;
         int appliedTarget = -2;
+        uint32_t appliedGen = 0;
+        uint64_t lastMonitorCheck = net::nowMs(), lastCursorCheck = 0;
         int tileCols = 0, tileRows = 0;
         std::vector<uint64_t> prevHash;
         std::vector<int> dirty;
@@ -779,9 +836,25 @@ private:
             bool queuePending = hasPendingOutgoing();
             uint64_t nowMsVal = net::nowMs();
             uint64_t nowUs = net::nowUs();
-            int target = targetIndex_.load();
-            if (target < 0 || target >= int(targets_.size())) target = 0;
-            bool switchTarget = (target != appliedTarget);
+            if (nowMsVal - lastMonitorCheck >= 1000) {
+                lastMonitorCheck = nowMsVal;
+                checkMonitors();
+            }
+            if ((clientCaps_ & proto::CAP_CURSOR) && nowMsVal - lastCursorCheck >= 15) {
+                lastCursorCheck = nowMsVal;
+                sendCursorIfChanged();
+            }
+            int target = 0;
+            uint32_t gen = 0;
+            CaptureTarget tgt;
+            {
+                std::lock_guard<std::mutex> lk(targetsMx_);
+                target = targetIndex_.load();
+                if (target < 0 || target >= int(targets_.size())) target = 0;
+                tgt = targets_[size_t(target)];
+                gen = targetsGen_;
+            }
+            bool switchTarget = (target != appliedTarget || gen != appliedGen);
             bool wantNow = switchTarget || forceFull_.load() || nowUs >= nextFrameUs;
             bool gated = false;
             if (h264Active && wantNow && !switchTarget && !forceFull_.load() && videoCongested(nowUs)) {
@@ -792,7 +865,7 @@ private:
 
             if (switchTarget) {
                 std::wstring err;
-                if (!cap.init(targets_[target].rect, err)) {
+                if (!cap.init(tgt.rect, err)) {
                     if (capFailCount++ < 3) log(3, L"Falha ao capturar tela: " + err);
                     Sleep(300);
                     nextFrameUs = net::nowUs();
@@ -803,13 +876,14 @@ private:
                 tileRows = (h + TS - 1) / TS;
                 prevHash.assign(size_t(tileCols) * tileRows, 0);
                 appliedTarget = target;
+                appliedGen = gen;
                 forceFull_ = true;
                 haveEncoded = false;
                 h264Active = clientH264 && !h264Failed;
                 if (h264Active) setupEncoder(w, h);
                 if (cap.backendInfo() != lastBackend) {
                     lastBackend = cap.backendInfo();
-                    log(0, L"Captura de tela (" + targets_[target].label + L"): " + lastBackend);
+                    log(0, L"Captura de tela (" + tgt.label + L"): " + lastBackend);
                 }
             }
 
@@ -1032,7 +1106,11 @@ private:
     std::string clientIp_;
     std::string clientName_;
     net::EncryptedChannel channel_;
+    mutable std::mutex targetsMx_;
     std::vector<CaptureTarget> targets_;
+    uint32_t targetsGen_ = 0; // bumped when targets_ is replaced
+    HCURSOR lastCursor_ = nullptr; // capture thread only
+    bool haveCursor_ = false;
     int fps_;
     std::atomic<bool> alive_{true};
     std::atomic<int> targetIndex_;
@@ -1050,7 +1128,6 @@ private:
     std::thread captureThread_;
     mutable std::mutex reasonMx_;
     std::wstring stopReason_;
-    std::string clientHelloName_;
 
     // Input tracking (rx thread only).
     uint32_t pressedButtons_ = 0;
@@ -1064,7 +1141,6 @@ private:
     mutable std::mutex outMx_;
     std::deque<std::shared_ptr<OutJob>> outQueue_;
     std::vector<uint8_t> chunkBuf_;
-    uint64_t chunkReadBytes_ = 0;
 };
 
 // ------------------------------- Server -------------------------------
@@ -1097,11 +1173,31 @@ void Server::setPassword(const std::string& password) {
     password_ = password;
 }
 
+void Server::setKeepAwake(bool v) {
+    opt_.keepAwake = v;
+    if (running_.load()) SetThreadExecutionState(v ? ES_CONTINUOUS | ES_SYSTEM_REQUIRED | ES_DISPLAY_REQUIRED : ES_CONTINUOUS);
+}
+
+bool Server::refreshTargets(std::vector<CaptureTarget>& out, int& initialTarget) {
+    int cfg = opt_.monitorConfig;
+    auto fresh = buildCaptureTargets(enumerateMonitors(), cfg);
+    std::lock_guard<std::mutex> lk(targetsMx_);
+    const bool changed = !sameTargets(fresh, targets_);
+    if (changed) {
+        targets_ = std::move(fresh);
+        initialTarget_ = targetIndexForMonitorConfig(targets_, opt_.monitorConfig);
+    }
+    out = targets_;
+    initialTarget = initialTarget_;
+    return changed;
+}
+
 bool Server::start(const ServerOptions& opt, HWND notify, std::wstring& err) {
     if (running_.load()) { err = L"O servidor já está ativo."; return false; }
     opt_ = opt;
     opt_.fps = std::clamp(opt_.fps, 5, 60);
     requireApproval_ = opt_.requireApproval;
+    clipboard_ = opt_.clipboard;
     { std::lock_guard<std::mutex> lk(passwordMx_); password_ = opt_.password; }
     {
         std::lock_guard<std::mutex> lk(targetsMx_);
@@ -1123,7 +1219,7 @@ bool Server::start(const ServerOptions& opt, HWND notify, std::wstring& err) {
         active_.reset();
     }
     running_ = true;
-    SetThreadExecutionState(ES_CONTINUOUS | ES_SYSTEM_REQUIRED | ES_DISPLAY_REQUIRED);
+    setKeepAwake(opt_.keepAwake);
     timeBeginPeriod(1); // 1 ms timer resolution for accurate frame pacing in the capture loop
     acceptThread_ = std::thread([this] { acceptLoop(); });
     log(1, L"Servidor ativo na porta " + std::to_wstring(opt_.port) + L".");
@@ -1177,6 +1273,13 @@ void Server::acceptLoop() {
         net::setNoDelay(c, true);
         {
             std::lock_guard<std::mutex> lk(activeMx_);
+            int& mine = preAuth_[net::sockaddrIp(addr)];
+            if (mine >= kMaxPreAuthPerIp || preAuthTotal_ >= kMaxPreAuthTotal) {
+                closesocket(c);
+                continue;
+            }
+            ++mine;
+            ++preAuthTotal_;
             pendingSockets_.push_back(c);
             ++pending_;
         }
@@ -1184,8 +1287,83 @@ void Server::acceptLoop() {
     }
 }
 
+namespace {
+struct ApprovalDialog {
+    const std::atomic<bool>* running;
+    DWORD shown = 0;
+};
+
+HRESULT CALLBACK approvalCallback(HWND h, UINT msg, WPARAM wParam, LPARAM, LONG_PTR ref) {
+    auto* d = reinterpret_cast<ApprovalDialog*>(ref);
+    if (msg == TDN_CREATED) {
+        SetWindowPos(h, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE);
+        SetForegroundWindow(h);
+    } else if (msg == TDN_TIMER) {
+        const DWORD secs = DWORD(wParam) / 1000;
+        if (!d->running->load() || secs >= DWORD(kApprovalSeconds)) {
+            SendMessageW(h, TDM_CLICK_BUTTON, IDNO, 0);
+        } else if (secs != d->shown) {
+            d->shown = secs;
+            std::wstring t = L"Recusa automática em " + std::to_wstring(kApprovalSeconds - int(secs)) + L" s.";
+            SendMessageW(h, TDM_SET_ELEMENT_TEXT, TDE_FOOTER, reinterpret_cast<LPARAM>(t.c_str()));
+        }
+    }
+    return S_OK;
+}
+} // namespace
+
+// Refusing is the default (Enter, Esc, closing the window or no answer).
+bool Server::askApproval(const std::wstring& clientName, const std::wstring& ip) {
+    const std::wstring text = L"O computador \"" + clientName + L"\" (" + ip + L") quer ver e controlar este computador.";
+    typedef HRESULT (WINAPI *TaskDialogFn)(const TASKDIALOGCONFIG*, int*, int*, BOOL*);
+    HMODULE cc = LoadLibraryW(L"comctl32.dll");
+    auto fn = cc ? reinterpret_cast<TaskDialogFn>(reinterpret_cast<void*>(GetProcAddress(cc, "TaskDialogIndirect"))) : nullptr;
+    int pressed = IDNO;
+    bool shown = false;
+    if (fn) {
+        ApprovalDialog d{ &running_ };
+        const TASKDIALOG_BUTTON buttons[] = { { IDYES, L"Permitir" }, { IDNO, L"Recusar" } };
+        const std::wstring footer = L"Recusa automática em " + std::to_wstring(kApprovalSeconds) + L" s.";
+        TASKDIALOGCONFIG c{};
+        c.cbSize = sizeof(c);
+        c.dwFlags = TDF_CALLBACK_TIMER | TDF_ALLOW_DIALOG_CANCELLATION;
+        c.pszWindowTitle = L"LinceDesk — autorizar conexão";
+        c.pszMainIcon = TD_WARNING_ICON;
+        c.pszMainInstruction = L"Permitir o acesso remoto?";
+        c.pszContent = text.c_str();
+        c.pszFooter = footer.c_str();
+        c.cButtons = 2;
+        c.pButtons = buttons;
+        c.nDefaultButton = IDNO;
+        c.pfCallback = approvalCallback;
+        c.lpCallbackData = reinterpret_cast<LONG_PTR>(&d);
+        shown = SUCCEEDED(fn(&c, &pressed, nullptr, nullptr));
+    }
+    if (!shown) {
+        pressed = MessageBoxW(nullptr, (text + L"\n\nPermitir a conexão?").c_str(), L"LinceDesk — autorizar conexão",
+                              MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2 | MB_TOPMOST | MB_SETFOREGROUND);
+    }
+    if (cc) FreeLibrary(cc);
+    return pressed == IDYES;
+}
+
 void Server::handleConnection(SOCKET sock, sockaddr_in addr) {
     const std::string ip = net::sockaddrIp(addr);
+    const uint64_t deadline = net::nowMs() + kHandshakeTimeoutMs;
+    struct PreAuthGuard {
+        Server* srv;
+        const std::string& ip;
+        bool held = true;
+        void release() {
+            if (!held) return;
+            held = false;
+            std::lock_guard<std::mutex> lk(srv->activeMx_);
+            auto it = srv->preAuth_.find(ip);
+            if (it != srv->preAuth_.end() && --it->second <= 0) srv->preAuth_.erase(it);
+            --srv->preAuthTotal_;
+        }
+        ~PreAuthGuard() { release(); }
+    } preAuth{ this, ip };
     struct PendingGuard {
         Server* srv;
         SOCKET sock;
@@ -1215,7 +1393,7 @@ void Server::handleConnection(SOCKET sock, sockaddr_in addr) {
     net::enableKeepAlive(sock, 10000, 2000);
 
     uint8_t chello[proto::kCHelloSize];
-    if (!net::recvAll(sock, chello, sizeof(chello))) { closeNow(); return; }
+    if (!net::recvAllUntil(sock, chello, sizeof(chello), deadline)) { closeNow(); return; }
     uint32_t magic = uint32_t(chello[0]) | (uint32_t(chello[1]) << 8) | (uint32_t(chello[2]) << 16) | (uint32_t(chello[3]) << 24);
     uint16_t version = uint16_t(chello[4]) | (uint16_t(chello[5]) << 8);
     auto sendSHeader = [&](uint16_t status, const uint8_t nonce[32]) {
@@ -1232,12 +1410,12 @@ void Server::handleConnection(SOCKET sock, sockaddr_in addr) {
         return;
     }
     if (!running_.load()) { closeNow(); return; }
-    if (slotBusy_.exchange(true)) {
+    // Only authenticated clients ever own the slot; it is taken after the password check below.
+    if (slotBusy_.load()) {
         sendSHeader(proto::HS_BUSY, nullptr);
         closeNow();
         return;
     }
-    slotGuard.held = true;
 
     uint64_t waitMs = 0;
     if (isLocked(ip, waitMs)) {
@@ -1251,14 +1429,14 @@ void Server::handleConnection(SOCKET sock, sockaddr_in addr) {
     crypto::randomBytes(snonce, sizeof(snonce));
     sendSHeader(proto::HS_OK, snonce);
 
+    uint8_t cproof[proto::kProofSize]; // read before the (slow) key derivation: silent connections cost no CPU
+    if (!net::recvAllUntil(sock, cproof, sizeof(cproof), deadline)) { closeNow(); return; }
     net::HandshakeKeys hk;
     const uint8_t* cnonce = chello + 8;
     std::string currentPassword;
     { std::lock_guard<std::mutex> lk(passwordMx_); currentPassword = password_; }
     net::deriveHandshakeKeys(currentPassword, cnonce, snonce, hk);
 
-    uint8_t cproof[proto::kProofSize];
-    if (!net::recvAll(sock, cproof, sizeof(cproof))) { closeNow(); return; }
     uint8_t reply[proto::kAuthReplySize] = {};
     if (!crypto::constantTimeEqual(cproof, hk.clientProof, 32)) {
         reply[0] = 0;
@@ -1280,6 +1458,7 @@ void Server::handleConnection(SOCKET sock, sockaddr_in addr) {
         return;
     }
     clearFailures(ip);
+    preAuth.release();
     reply[0] = 1;
     memcpy(reply + 1, hk.serverProof, 32);
     if (!net::sendAll(sock, reply, sizeof(reply))) { closeNow(); return; }
@@ -1302,13 +1481,16 @@ void Server::handleConnection(SOCKET sock, sockaddr_in addr) {
     }
     std::string clientName = nameUtf8.empty() ? "Cliente" : nameUtf8;
 
+    if (slotBusy_.exchange(true)) { // another client authenticated at the same time
+        std::string busy = "O computador remoto já está em uma sessão ativa.";
+        ch.sendMsg(proto::MSG_DISCONNECT, reinterpret_cast<const uint8_t*>(busy.data()), uint32_t(busy.size()));
+        closeNow();
+        return;
+    }
+    slotGuard.held = true;
+
     if (requireApproval_.load()) {
-        std::wstring prompt = L"LinceDesk — pedido de acesso remoto\n\n"
-                              L"O computador \"" + wide(clientName) + L"\" (" + wide(ip) + L")\n"
-                              L"quer controlar este computador.\n\nPermitir a conexão?";
-        int res = MessageBoxW(nullptr, prompt.c_str(), L"LinceDesk — autorizar conexão",
-                              MB_YESNO | MB_ICONQUESTION | MB_DEFBUTTON1 | MB_TOPMOST | MB_SETFOREGROUND);
-        if (res != IDYES) {
+        if (!askApproval(wide(clientName), wide(ip))) {
             std::string refusal = "Conexão recusada pelo computador remoto.";
             ch.sendMsg(proto::MSG_DISCONNECT, reinterpret_cast<const uint8_t*>(refusal.data()), uint32_t(refusal.size()));
             log(2, L"Conexão de \"" + wide(clientName) + L"\" (" + wide(ip) + L") recusada pelo usuário.");
@@ -1320,11 +1502,7 @@ void Server::handleConnection(SOCKET sock, sockaddr_in addr) {
 
     std::vector<CaptureTarget> targets;
     int initialTarget = 0;
-    {
-        std::lock_guard<std::mutex> lk(targetsMx_);
-        targets = targets_;
-        initialTarget = initialTarget_;
-    }
+    refreshTargets(targets, initialTarget);
     auto session = std::make_shared<Session>(this, sock, ip, clientName, hk, targets, initialTarget, opt_.fps, clientCaps);
     {
         std::lock_guard<std::mutex> lk(activeMx_);
@@ -1341,7 +1519,10 @@ void Server::handleConnection(SOCKET sock, sockaddr_in addr) {
         postEvent(std::move(ev));
         log(1, L"Cliente conectado: " + wide(clientName) + L" (" + wide(ip) + L").");
     }
+    // The state belongs to this thread; the PC and display stay on for the whole session.
+    SetThreadExecutionState(ES_CONTINUOUS | ES_SYSTEM_REQUIRED | ES_DISPLAY_REQUIRED);
     session->run();
+    SetThreadExecutionState(ES_CONTINUOUS);
     // ~session closes the socket (destructor of the local shared_ptr is last), then ~PendingGuard removes it from pendingSockets_.
 }
 
@@ -1369,13 +1550,6 @@ bool Server::isLocked(const std::string& ip, uint64_t& waitMs) {
     uint64_t now = net::nowMs();
     if (it->second.until > now) { waitMs = it->second.until - now; return true; }
     return false;
-}
-
-void Server::recordFailure(const std::string& ip) {
-    std::lock_guard<std::mutex> lk(lockMx_);
-    auto& f = failures_[ip];
-    ++f.fails;
-    if (f.fails >= 5) { f.until = net::nowMs() + 30000; f.fails = 0; }
 }
 
 void Server::clearFailures(const std::string& ip) {
@@ -1417,13 +1591,12 @@ int Server::currentTarget() const {
 
 uint32_t Server::sessionTargetsCount() const {
     auto s = activeSession();
-    return s ? uint32_t(s->targets().size()) : 0;
+    return s ? uint32_t(s->targetCount()) : 0;
 }
 
 std::wstring Server::sessionTargetLabel(int idx) const {
     auto s = activeSession();
-    if (!s || idx < 0 || idx >= int(s->targets().size())) return L"";
-    return s->targets()[idx].label;
+    return s ? s->targetLabel(idx) : L"";
 }
 
 bool Server::sendClipboardUtf8(const std::string& text) {

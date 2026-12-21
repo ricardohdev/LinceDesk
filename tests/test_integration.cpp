@@ -110,6 +110,31 @@ int main() {
         Sleep(350); // the server keeps the slot briefly after a failed auth (anti brute-force delay)
     }
 
+    // Unauthenticated connections must not take the session slot, not even when they trickle bytes forever.
+    std::wstring rawErr;
+    std::vector<SOCKET> idle;
+    for (int i = 0; i < 3; ++i) {
+        SOCKET s = net::tcpConnect("127.0.0.1", 47901, 2000, rawErr);
+        uint8_t hello[proto::kCHelloSize] = { 'L', 'N', 'C', '1', uint8_t(proto::kVersion), 0 };
+        net::sendAll(s, hello, sizeof(hello));
+        idle.push_back(s);
+    }
+    std::atomic<int> trickleMs{-1};
+    std::thread trickler([&] {
+        std::wstring te;
+        SOCKET s = net::tcpConnect("127.0.0.1", 47901, 2000, te);
+        const uint64_t t0 = net::nowMs();
+        net::setTimeouts(s, 500, 500);
+        char b = 'L', in = 0;
+        while (net::nowMs() - t0 < 15000) {
+            send(s, &b, 1, 0);
+            int n = recv(s, &in, 1, 0); // times out after 500 ms while the server keeps the connection open
+            if (n == 0 || (n < 0 && WSAGetLastError() != WSAETIMEDOUT)) { trickleMs = int(net::nowMs() - t0); break; }
+        }
+        net::closeSocket(s);
+    });
+    Sleep(150);
+
     // Connect for real.
     auto client = std::make_shared<ClientSession>();
     ClientSessionInfo info; std::wstring cerr;
@@ -131,7 +156,10 @@ int main() {
     cbs.onClipboard = [&](const std::wstring& t) { std::lock_guard<std::mutex> lk(cbMx); remoteClip = t; gotRemoteClip = true; };
     cbs.onClosed = [&](const std::wstring& r) { std::lock_guard<std::mutex> lk(cbMx); closedReason = r; remoteClosed = true; };
     cbs.onTransfer = [&](const ClientTransferEvent& ev) { std::lock_guard<std::mutex> lk(cbMx); ctransfers.push_back(ev); };
-    cbs.onNotice = [&](const std::wstring&) {};
+    std::atomic<int> notices{0}, cursors{0}, infoTargets{0};
+    cbs.onNotice = [&](const std::wstring&) { notices.fetch_add(1); };
+    cbs.onCursor = [&](const ClientCursor&) { cursors.fetch_add(1); };
+    cbs.onSessionInfo = [&](const ClientSessionInfo& i) { infoTargets = int(i.targets.size()); };
     client->start(cbs);
 
     expect(waitFor([&] { return frames.load() > 0; }, 5000), "received video frames");
@@ -158,6 +186,24 @@ int main() {
     expect(waitFor([&] { return server.hasClient(); }, 1000), "server reports active client");
     printf("      server sees client='%ls' ip='%ls'\n", server.clientName().c_str(), server.clientIp().c_str());
 
+    expect(waitFor([&] { return cursors.load() > 0; }, 2000), "client received the pointer shape");
+    client->sendSas();
+    expect(waitFor([&] { return notices.load() > 0; }, 2000), "client told that Ctrl+Alt+Del is not available");
+    {
+        // Host display switched off / resolution changed during the session: the stream must follow.
+        MonitorDesc m;
+        m.rect = { 0, 0, 800, 600 };
+        m.primary = true;
+        m.label = L"Monitor de teste";
+        m.device = L"TESTE";
+        setMonitorsForTest({ m });
+        int nw = 0, nh = 0;
+        expect(waitFor([&] { return client->frameSize(nw, nh) && nw == 800 && nh == 600; }, 5000), "stream follows a resolution change");
+        expect(infoTargets.load() == 1, "client received the new monitor list");
+        setMonitorsForTest({});
+        expect(waitFor([&] { return client->frameSize(nw, nh) && nw == fw && nh == fh; }, 5000), "stream returns to the original resolution");
+    }
+
     // Busy rejection while first client connected.
     {
         ClientSession second;
@@ -166,6 +212,10 @@ int main() {
         expect(!ok, "second client rejected as busy");
         printf("      motivo: %ls\n", e2.c_str());
     }
+
+    server.setClipboardEnabled(false);
+    expect(!server.sendClipboardUtf8("nao enviar"), "clipboard sharing can be turned off");
+    server.setClipboardEnabled(true);
 
     // Clipboard host -> client.
     expect(server.sendClipboardUtf8("Ola do servidor: acentuacao \xC3\xA7\xC3\xA3o"), "server send clipboard");
@@ -269,6 +319,10 @@ int main() {
     }
 
     client->close();
+    trickler.join();
+    printf("      conexao a conta-gotas derrubada em %d ms\n", trickleMs.load());
+    expect(trickleMs.load() > 0 && trickleMs.load() < 11000, "trickling connection dropped by the handshake deadline");
+    for (SOCKET& s : idle) net::closeSocket(s);
     server.stop();
     DestroyWindow(sink);
     net::cleanup();

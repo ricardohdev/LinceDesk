@@ -98,6 +98,16 @@ bool getClipboardText(std::wstring& out) {
     out.clear();
     for (int i = 0; i < 8; ++i) {
         if (OpenClipboard(nullptr)) {
+            // Password managers mark what they copy; that never leaves this PC.
+            static const UINT fmtIgnore = RegisterClipboardFormatW(L"Clipboard Viewer Ignore");
+            static const UINT fmtExclude = RegisterClipboardFormatW(L"ExcludeClipboardContentFromMonitorProcessing");
+            static const UINT fmtHistory = RegisterClipboardFormatW(L"CanIncludeInClipboardHistory");
+            bool isPrivate = IsClipboardFormatAvailable(fmtIgnore) || IsClipboardFormatAvailable(fmtExclude);
+            if (HANDLE hh = GetClipboardData(fmtHistory)) {
+                const void* v = GlobalSize(hh) >= sizeof(DWORD) ? GlobalLock(hh) : nullptr;
+                if (v) { isPrivate = isPrivate || *static_cast<const DWORD*>(v) == 0; GlobalUnlock(hh); }
+            }
+            if (isPrivate) { CloseClipboard(); return false; }
             HANDLE h = GetClipboardData(CF_UNICODETEXT);
             if (h) {
                 const wchar_t* p = static_cast<const wchar_t*>(GlobalLock(h));
@@ -152,19 +162,26 @@ bool pickFileDialog(HWND owner, std::wstring& path) {
     return true;
 }
 
-bool ensureFirewallRule(uint16_t port, std::wstring& message) {
+bool ensureFirewallRule(uint16_t port, FirewallScope scope, std::wstring& message) {
     std::wstring rule = L"LinceDesk-TCP-" + std::to_wstring(port);
-    std::wstring inner = L"netsh advfirewall firewall delete rule name=" + rule +
-                         L" >nul 2>&1 & netsh advfirewall firewall add rule name=" + rule +
+    wchar_t sys[MAX_PATH] = {};
+    GetSystemDirectoryW(sys, MAX_PATH);
+    const std::wstring netsh = L"\"" + std::wstring(sys) + L"\\netsh.exe\"";
+    const wchar_t* limits = scope == FirewallScope::PrivateLan ? L" profile=private,domain remoteip=LocalSubnet"
+                          : scope == FirewallScope::AnyLan     ? L" profile=any remoteip=LocalSubnet"
+                                                               : L" profile=any remoteip=any";
+    std::wstring inner = netsh + L" advfirewall firewall delete rule name=" + rule +
+                         L" >nul 2>&1 & " + netsh + L" advfirewall firewall add rule name=" + rule +
                          L" dir=in action=allow protocol=TCP localport=" + std::to_wstring(port) +
-                         L" profile=any enable=yes";
+                         L" program=\"" + getExePath() + L"\"" + limits + L" enable=yes";
     DWORD ec = 1;
     if (!runElevatedAndWait(L"cmd.exe", L"/c \"" + inner + L"\"", ec)) {
         message = L"Operação cancelada ou sem permissão de administrador.";
         return false;
     }
     if (ec == 0) {
-        message = L"Regra de firewall criada para a porta TCP " + std::to_wstring(port) + L".";
+        message = L"Firewall liberado para o LinceDesk na porta TCP " + std::to_wstring(port) + L".";
+        if (scope == FirewallScope::PrivateLan) message += L" Se não conectar, confira se a rede está como Privada no Windows.";
         return true;
     }
     message = L"Não foi possível liberar o firewall (código " + std::to_wstring(ec) + L").";
