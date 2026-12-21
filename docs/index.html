@@ -1,0 +1,182 @@
+<!DOCTYPE html>
+<html lang="pt-BR">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>LinceDesk: acesso remoto rápido para rede local, em C++ para Windows</title>
+<meta name="description" content="LinceDesk é um programa gratuito e de código aberto de acesso remoto para Windows em rede local: vídeo H.264 de baixa latência, criptografia AES-256-GCM, sem nuvem, sem conta e sem sessão RDP.">
+<link rel="canonical" href="https://ricardohdev.github.io/LinceDesk/">
+<link rel="icon" type="image/png" href="icon.png">
+<meta property="og:type" content="website">
+<meta property="og:title" content="LinceDesk: acesso remoto rápido para rede local">
+<meta property="og:description" content="Gratuito e de código aberto. Vídeo H.264 de baixa latência, criptografia AES-256-GCM, sem nuvem e sem conta.">
+<meta property="og:url" content="https://ricardohdev.github.io/LinceDesk/">
+<meta property="og:image" content="https://ricardohdev.github.io/LinceDesk/icon.png">
+<meta property="og:locale" content="pt_BR">
+<script type="application/ld+json">
+{
+  "@context": "https://schema.org",
+  "@type": "SoftwareApplication",
+  "name": "LinceDesk",
+  "applicationCategory": "UtilitiesApplication",
+  "operatingSystem": "Windows 10, Windows 11",
+  "offers": { "@type": "Offer", "price": "0", "priceCurrency": "BRL" },
+  "description": "Acesso remoto de baixa latência para rede local, em C++ nativo para Windows, sem nuvem e sem conta.",
+  "url": "https://ricardohdev.github.io/LinceDesk/",
+  "downloadUrl": "https://github.com/ricardohdev/LinceDesk/releases/latest",
+  "license": "https://opensource.org/licenses/MIT"
+}
+</script>
+<style>
+  :root {
+    --bg-deep: #070c16; --bg: #0b1220; --panel: #111b2e; --border: #20304b;
+    --text: #f1f5f9; --dim: #9fb0c8; --mute: #8193ab;
+    --accent: #2dd4bf; --accent2: #38bdf8; --accent-dark: #0b3b3a;
+  }
+  * { box-sizing: border-box; }
+  html { -webkit-text-size-adjust: 100%; }
+  body {
+    margin: 0; background: var(--bg-deep); color: var(--text);
+    font: 17px/1.6 "Segoe UI", system-ui, -apple-system, Roboto, sans-serif;
+  }
+  a { color: var(--accent); }
+  a:focus-visible, .btn:focus-visible { outline: 3px solid var(--accent2); outline-offset: 3px; }
+  .wrap { max-width: 1040px; margin: 0 auto; padding: 0 24px; }
+
+  header.top { border-bottom: 1px solid var(--border); background: var(--bg); }
+  header.top .wrap { display: flex; align-items: center; justify-content: space-between; height: 64px; }
+  .brand { display: flex; align-items: center; gap: 10px; color: var(--text); text-decoration: none; font-weight: 700; font-size: 18px; }
+  .brand img { width: 32px; height: 32px; }
+  nav a { color: var(--dim); text-decoration: none; margin-left: 22px; font-size: 15px; }
+  nav a:hover { color: var(--text); }
+
+  .hero { padding: 88px 0 72px; background: radial-gradient(900px 420px at 80% -10%, rgba(45,212,191,.14), transparent 60%), var(--bg-deep); }
+  .hero .wrap { display: grid; grid-template-columns: 1.4fr 1fr; gap: 48px; align-items: center; }
+  .eyebrow { color: var(--accent); font-weight: 600; font-size: 14px; letter-spacing: .06em; text-transform: uppercase; margin: 0 0 14px; }
+  h1 { font-size: clamp(34px, 5vw, 52px); line-height: 1.1; margin: 0 0 20px; letter-spacing: -.02em; }
+  .lead { color: var(--dim); font-size: 19px; margin: 0 0 32px; max-width: 34em; }
+  .actions { display: flex; flex-wrap: wrap; gap: 14px; }
+  .btn { display: inline-flex; align-items: center; justify-content: center; min-height: 48px; padding: 0 24px; border-radius: 10px; font-weight: 600; text-decoration: none; font-size: 16px; }
+  .btn.primary { background: var(--accent); color: #04211e; }
+  .btn.primary:hover { background: #5eead4; }
+  .btn.ghost { border: 1px solid var(--border); color: var(--text); }
+  .btn.ghost:hover { border-color: var(--accent); }
+  .note { color: var(--mute); font-size: 14px; margin: 16px 0 0; }
+  .hero-art { justify-self: center; text-align: center; }
+  .hero-art img { width: min(240px, 60vw); height: auto; filter: drop-shadow(0 24px 48px rgba(45,212,191,.25)); }
+
+  section { padding: 72px 0; border-top: 1px solid var(--border); }
+  h2 { font-size: 30px; margin: 0 0 12px; letter-spacing: -.01em; }
+  .sub { color: var(--dim); margin: 0 0 36px; max-width: 40em; }
+  .grid { display: grid; grid-template-columns: repeat(3, 1fr); gap: 20px; }
+  .card { background: var(--panel); border: 1px solid var(--border); border-radius: 14px; padding: 24px; }
+  .card h3 { margin: 0 0 8px; font-size: 18px; }
+  .card p { margin: 0; color: var(--dim); font-size: 16px; }
+
+  ol.steps { counter-reset: s; list-style: none; padding: 0; margin: 0; display: grid; gap: 16px; }
+  ol.steps li { counter-increment: s; background: var(--panel); border: 1px solid var(--border); border-radius: 14px; padding: 20px 24px 20px 72px; position: relative; color: var(--dim); }
+  ol.steps li strong { color: var(--text); }
+  ol.steps li::before { content: counter(s); position: absolute; left: 24px; top: 18px; width: 32px; height: 32px; border-radius: 50%; background: var(--accent-dark); color: var(--accent); font-weight: 700; display: grid; place-items: center; }
+  code { background: var(--bg); border: 1px solid var(--border); border-radius: 6px; padding: 1px 6px; font-size: .92em; color: var(--text); }
+
+  .two { display: grid; grid-template-columns: 1fr 1fr; gap: 20px; }
+  footer { border-top: 1px solid var(--border); padding: 32px 0 48px; color: var(--mute); font-size: 14px; }
+  footer a { color: var(--dim); }
+
+  @media (max-width: 860px) {
+    .hero { padding: 56px 0 48px; }
+    .hero .wrap { grid-template-columns: 1fr; }
+    .hero-art { order: -1; justify-self: start; }
+    .hero-art img { width: 120px; }
+    .grid, .two { grid-template-columns: 1fr; }
+    nav a:not(:last-child) { display: none; }
+  }
+  @media (prefers-reduced-motion: no-preference) {
+    .btn { transition: background-color .15s, border-color .15s; }
+  }
+</style>
+</head>
+<body>
+<header class="top">
+  <div class="wrap">
+    <a class="brand" href="./"><img src="icon.png" alt="" width="32" height="32">LinceDesk</a>
+    <nav aria-label="Seções">
+      <a href="#recursos">Recursos</a>
+      <a href="#como-usar">Como usar</a>
+      <a href="#seguranca">Segurança</a>
+      <a href="https://github.com/ricardohdev/LinceDesk">GitHub</a>
+    </nav>
+  </div>
+</header>
+
+<main>
+  <div class="hero">
+    <div class="wrap">
+      <div>
+        <p class="eyebrow">Gratuito e de código aberto</p>
+        <h1>Acesso remoto rápido para a sua rede local</h1>
+        <p class="lead">Controle outro computador Windows da mesma rede com vídeo H.264 de baixa latência e criptografia de ponta a ponta. Sem nuvem, sem conta e sem instalação: é um único executável.</p>
+        <div class="actions">
+          <a class="btn primary" href="https://github.com/ricardohdev/LinceDesk/releases/latest">Baixar a última versão</a>
+          <a class="btn ghost" href="https://github.com/ricardohdev/LinceDesk">Ver o código-fonte</a>
+        </div>
+        <p class="note">Windows 10 e 11, 64 bits. Executável único de cerca de 1,7 MB. Licença MIT.</p>
+      </div>
+      <div class="hero-art">
+        <img src="icon.png" alt="Ícone do LinceDesk" width="240" height="240">
+      </div>
+    </div>
+  </div>
+
+  <section id="recursos">
+    <div class="wrap">
+      <h2>Recursos</h2>
+      <p class="sub">Feito em C++ nativo com as APIs do próprio Windows, para usar pouco processamento e pouca rede.</p>
+      <div class="grid">
+        <div class="card"><h3>Vídeo H.264</h3><p>Codificação pelo Media Foundation do Windows, com ajuste automático de qualidade conforme a rede aguenta.</p></div>
+        <div class="card"><h3>Até 60 fps</h3><p>Captura por DXGI Desktop Duplication e envio de quadros só quando a tela muda.</p></div>
+        <div class="card"><h3>Sessão física, sem RDP</h3><p>Espelha a tela real do computador, sem criar uma sessão de Área de Trabalho Remota nem instalar drivers.</p></div>
+        <div class="card"><h3>Arquivos e área de transferência</h3><p>Envie arquivos nos dois sentidos, arraste e solte no visualizador e sincronize o texto copiado.</p></div>
+        <div class="card"><h3>Vários monitores</h3><p>Escolha qual tela acompanhar e alterne entre elas pela barra de ferramentas.</p></div>
+        <div class="card"><h3>Sem dependências</h3><p>Não precisa instalar nada: o mesmo executável funciona como host e como cliente.</p></div>
+      </div>
+    </div>
+  </section>
+
+  <section id="como-usar">
+    <div class="wrap">
+      <h2>Como usar</h2>
+      <p class="sub">Os dois computadores precisam estar na mesma rede e na mesma versão do LinceDesk.</p>
+      <ol class="steps">
+        <li><strong>No computador que será acessado,</strong> abra o <code>LinceDesk.exe</code> e anote o endereço IP e a senha mostrados em <em>Este computador</em>.</li>
+        <li><strong>Libere o firewall</strong> com o botão <em>Liberar firewall</em> na primeira vez, se o Windows pedir.</li>
+        <li><strong>No outro computador,</strong> abra o LinceDesk, vá em <em>Acessar computador</em>, digite o IP e a senha e clique em conectar.</li>
+      </ol>
+    </div>
+  </section>
+
+  <section id="seguranca">
+    <div class="wrap">
+      <h2>Segurança e privacidade</h2>
+      <div class="two">
+        <div class="card">
+          <h3>Conexão criptografada</h3>
+          <p>Cada mensagem é cifrada com AES-256-GCM, e os dois lados se autenticam pela senha com PBKDF2-HMAC-SHA256. Depois de 5 senhas erradas, o IP é bloqueado temporariamente, e o host pode exigir confirmação a cada conexão.</p>
+        </div>
+        <div class="card">
+          <h3>Nada sai da sua rede</h3>
+          <p>A conexão vai direto entre os dois computadores escolhidos por você. Não há telemetria, contas, servidores intermediários nem atualização automática.</p>
+        </div>
+      </div>
+      <p class="note">Antivírus às vezes sinalizam programas de acesso remoto sem assinatura digital. Confira o SHA-256 publicado em cada versão (<code>LinceDesk.exe.sha256</code>). A assinatura digital pelo SignPath Foundation está em andamento.</p>
+    </div>
+  </section>
+</main>
+
+<footer>
+  <div class="wrap">
+    LinceDesk, por <a href="https://github.com/ricardohdev">Ricardo Ramos</a>. Código aberto sob a <a href="https://github.com/ricardohdev/LinceDesk/blob/main/LICENSE">licença MIT</a>.
+  </div>
+</footer>
+</body>
+</html>
