@@ -40,6 +40,7 @@ struct Config {
     bool clipboardSync = true;
     bool keepAwake = true;
     bool gpuEncode = false;
+    bool nativeResolution = false;
     std::string hostPassword;
     std::string lastHost;
     int lastPort = 47890;

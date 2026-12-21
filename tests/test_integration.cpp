@@ -201,6 +201,13 @@ int main() {
         int nw = 0, nh = 0;
         expect(waitFor([&] { return client->frameSize(nw, nh) && nw == 800 && nh == 600; }, 5000), "stream follows a resolution change");
         expect(infoTargets.load() == 1, "client received the new monitor list");
+        m.rect = { 0, 0, 2560, 1440 };
+        setMonitorsForTest({ m });
+        expect(waitFor([&] { return client->frameSize(nw, nh) && nw == 1920 && nh == 1080; }, 5000), "large screen is reduced to 1080p by default");
+        server.setNativeResolution(true);
+        expect(waitFor([&] { return client->frameSize(nw, nh) && nw == 2560 && nh == 1440; }, 5000), "native resolution can be turned on mid-session");
+        server.setNativeResolution(false);
+        expect(waitFor([&] { return client->frameSize(nw, nh) && nw == 1920 && nh == 1080; }, 5000), "and off again");
         setMonitorsForTest({});
         expect(waitFor([&] { return client->frameSize(nw, nh) && nw == fw && nh == fh; }, 5000), "stream returns to the original resolution");
         server.setGpuEncode(false);

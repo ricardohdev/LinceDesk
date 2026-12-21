@@ -701,6 +701,7 @@ private:
         // ---------------- H.264 with congestion-controlled bitrate ----------------
         const bool clientH264 = (clientCaps_ & proto::CAP_H264) != 0;
         h264::Encoder enc;
+        bool seenGpu = server_->gpuEncode_.load(), seenNative = server_->nativeRes_.load();
         bool encGpu = false; // what the user asked for when enc was created
         bool h264Active = false, h264Failed = false, haveEncoded = false;
         int bitrateKbps = 0;
@@ -727,10 +728,16 @@ private:
         }
         FastScaler streamScaler;
         std::vector<uint8_t> scaledFrame;
+        // Largest picture Windows' own H.264 encoder and decoder take.
+        constexpr int kNativeMaxW = 4096, kNativeMaxH = 2304;
+        bool nativeFailed = false;
         auto streamSize = [&](int w, int h, int& sw, int& sh) {
+            const bool native = server_->nativeRes_.load() && !nativeFailed;
+            const int maxW = native ? std::max(kMaxStreamW, kNativeMaxW) : kMaxStreamW;
+            const int maxH = native ? std::max(kMaxStreamH, kNativeMaxH) : kMaxStreamH;
             sw = w; sh = h;
-            if (w > kMaxStreamW || h > kMaxStreamH) {
-                double s = std::min(double(kMaxStreamW) / w, double(kMaxStreamH) / h);
+            if (w > maxW || h > maxH) {
+                double s = std::min(double(maxW) / w, double(maxH) / h);
                 sw = std::max(16, int(w * s) & ~1);
                 sh = std::max(16, int(h * s) & ~1);
             }
@@ -739,13 +746,22 @@ private:
         auto setupEncoder = [&](int srcW, int srcH) -> bool {
             int w = 0, h = 0;
             streamSize(srcW, srcH, w, h);
+            const bool larger = w > kMaxStreamW || h > kMaxStreamH;
             double px = double(w) * double(h);
             maxKbps = std::clamp(int(px * fps_ * 0.2 / 1000.0), 4000, 30000);
             if (bitrateKbps == 0) bitrateKbps = std::min(maxKbps, 8000); // LAN-friendly start; the controller backs off quickly if needed
             bitrateKbps = std::clamp(bitrateKbps, minKbps, maxKbps);
             std::wstring err;
             encGpu = server_->gpuEncode_.load();
-            if (!enc.init(w, h, fps_, bitrateKbps, err, encGpu)) {
+            bool ok = enc.init(w, h, fps_, bitrateKbps, err, encGpu);
+            if (!ok && larger) {
+                log(2, L"O codificador não aceitou a resolução nativa (" + err + L"); transmitindo em até " +
+                       std::to_wstring(kMaxStreamW) + L"x" + std::to_wstring(kMaxStreamH) + L".");
+                nativeFailed = true;
+                streamSize(srcW, srcH, w, h);
+                ok = enc.init(w, h, fps_, bitrateKbps, err, encGpu);
+            }
+            if (!ok) {
                 log(2, L"H.264 indisponível neste computador (" + err + L"); usando o modo compatível (LZ4).");
                 h264Failed = true;
                 h264Active = false;
@@ -768,6 +784,7 @@ private:
             streamSize(srcW, srcH, w, h);
             if (!enc.ready() || enc.width() != w || enc.height() != h || encGpu != server_->gpuEncode_.load()) {
                 if (!setupEncoder(srcW, srcH)) return true;
+                w = enc.width(); h = enc.height();
                 key = true;
             }
             if (w != srcW || h != srcH) {
@@ -883,6 +900,11 @@ private:
                 gen = targetsGen_;
             }
             bool switchTarget = (target != appliedTarget || gen != appliedGen);
+            if (seenGpu != server_->gpuEncode_.load() || seenNative != server_->nativeRes_.load()) {
+                seenGpu = server_->gpuEncode_.load();
+                seenNative = server_->nativeRes_.load();
+                forceFull_ = true; // apply now, even on a static screen
+            }
             bool wantNow = switchTarget || forceFull_.load() || nowUs >= nextFrameUs;
             bool gated = false;
             if (h264Active && wantNow && !switchTarget && !forceFull_.load() && videoCongested(nowUs)) {
@@ -1226,6 +1248,7 @@ bool Server::start(const ServerOptions& opt, HWND notify, std::wstring& err) {
     requireApproval_ = opt_.requireApproval;
     clipboard_ = opt_.clipboard;
     gpuEncode_ = opt_.gpuEncode;
+    nativeRes_ = opt_.nativeResolution;
     { std::lock_guard<std::mutex> lk(passwordMx_); password_ = opt_.password; }
     {
         std::lock_guard<std::mutex> lk(targetsMx_);

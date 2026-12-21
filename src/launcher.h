@@ -93,6 +93,7 @@ private:
     void toggleClipboard();
     void toggleKeepAwake();
     void toggleGpuEncode();
+    void toggleNativeResolution();
     void freeFirewall();
     void elevate();
     void doConnect();

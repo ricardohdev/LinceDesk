@@ -420,6 +420,7 @@ void LauncherWindow::startHost() {
     opt.clipboard = cfg_.clipboardSync;
     opt.keepAwake = cfg_.keepAwake;
     opt.gpuEncode = cfg_.gpuEncode;
+    opt.nativeResolution = cfg_.nativeResolution;
     std::wstring err;
     if (!server_.start(opt, hwnd_, err)) {
         hostError_ = err;
@@ -490,6 +491,14 @@ void LauncherWindow::toggleGpuEncode() {
     cfg_.save();
     addLog(0, cfg_.gpuEncode ? L"Vídeo codificado pela placa de vídeo, se ela for compatível: menos processador, um pouco mais de atraso."
                              : L"Vídeo codificado pelo processador.", true);
+}
+
+void LauncherWindow::toggleNativeResolution() {
+    cfg_.nativeResolution = !cfg_.nativeResolution;
+    server_.setNativeResolution(cfg_.nativeResolution);
+    cfg_.save();
+    addLog(0, cfg_.nativeResolution ? L"Telas acima de 1920x1080 são transmitidas na resolução nativa: mais nitidez, mais rede e processador."
+                                    : L"Telas acima de 1920x1080 são reduzidas para 1080p na transmissão.", true);
 }
 
 void LauncherWindow::hostSendFile() {
@@ -754,6 +763,7 @@ void LauncherWindow::showTrayMenu() {
     AppendMenuW(m, MF_STRING, 2, server_.isRunning() ? L"Parar servidor" : L"Iniciar servidor");
     AppendMenuW(m, MF_STRING | (cfg_.keepAwake ? MF_CHECKED : 0), 4, L"Manter este PC acordado com o servidor ativo");
     AppendMenuW(m, MF_STRING | (cfg_.gpuEncode ? MF_CHECKED : 0), 5, L"Usar a placa de vídeo para transmitir (menos CPU)");
+    AppendMenuW(m, MF_STRING | (cfg_.nativeResolution ? MF_CHECKED : 0), 6, L"Transmitir na resolução nativa (telas acima de 1080p)");
     AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
     AppendMenuW(m, MF_STRING, 3, L"Sair");
     POINT pt{};
@@ -769,6 +779,7 @@ void LauncherWindow::showTrayMenu() {
     } else if (cmd == 3) requestExit();
     else if (cmd == 4) toggleKeepAwake();
     else if (cmd == 5) toggleGpuEncode();
+    else if (cmd == 6) toggleNativeResolution();
 }
 
 void LauncherWindow::handleTray(WPARAM, LPARAM lParam) {
