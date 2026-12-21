@@ -488,7 +488,7 @@ bool ClientSession::applyFrame(std::vector<uint8_t>& payload) {
     if (r.remaining() != 0) return false;
     auto snap = freeFrame(rxFrame_->size());
     memcpy(snap->data(), rxFrame_->data(), rxFrame_->size());
-    publishFrame(std::move(snap), target);
+    publishFrame(std::move(snap), target, false);
     return true;
 }
 
@@ -505,11 +505,14 @@ std::shared_ptr<std::vector<uint8_t>> ClientSession::freeFrame(size_t bytes) {
     return f;
 }
 
-void ClientSession::publishFrame(std::shared_ptr<std::vector<uint8_t>> snap, int target) {
+void ClientSession::publishFrame(std::shared_ptr<std::vector<uint8_t>> snap, int target, bool nv12) {
+    static std::atomic<uint64_t> serial{0};
     // The UI copies the shared_ptr under a very short lock and never blocks the receiver.
     {
         std::lock_guard<std::mutex> lk(frameMx_);
         presentFrame_ = std::move(snap);
+        presentNv12_ = nv12;
+        presentSerial_ = ++serial;
         fw_ = rxW_;
         fh_ = rxH_;
         presentTarget_ = target;
@@ -558,9 +561,10 @@ bool ClientSession::applyH264(std::vector<uint8_t>& payload) {
     rxFrame_.reset(); // tiles restart from a full frame if the host ever leaves H.264
     rxW_ = int(w);
     rxH_ = int(h);
-    auto frame = freeFrame(size_t(w) * h * 4);
+    const bool nv12 = nv12Out_.load();
+    auto frame = freeFrame(nv12 ? h264::nv12Size(int(w), int(h)) : size_t(w) * h * 4);
     bool got = false;
-    if (!decoder_->decode(au, len, int(w), int(h), frame->data(), got)) {
+    if (!decoder_->decode(au, len, int(w), int(h), frame->data(), got, nv12)) {
         // Recover instead of dropping the session: restart the decoder and ask for a fresh keyframe.
         decoder_->shutdown();
         decoderNeedsKey_ = true;
@@ -571,15 +575,27 @@ bool ClientSession::applyH264(std::vector<uint8_t>& payload) {
         decoderNeedsKey_ = false;
         keyRequested_ = false;
     }
-    if (got) publishFrame(std::move(frame), target);
+    if (got) publishFrame(std::move(frame), target, nv12);
     return true;
 }
 
 bool ClientSession::snapshotFrame(std::shared_ptr<const std::vector<uint8_t>>& data, int& w, int& h, int& target) {
+    VideoFrame f;
+    if (!snapshotVideo(f)) return false;
+    data = f.data;
+    w = f.w; h = f.h; target = f.target;
+    if (f.nv12) {
+        auto bgra = std::make_shared<std::vector<uint8_t>>(size_t(w) * h * 4);
+        h264::nv12ToBgra(f.data->data(), w, f.data->data() + size_t(w) * h, (w + 1) / 2 * 2, w, h, bgra->data(), w * 4);
+        data = std::move(bgra);
+    }
+    return true;
+}
+
+bool ClientSession::snapshotVideo(VideoFrame& f) {
     std::lock_guard<std::mutex> lk(frameMx_);
-    data = presentFrame_;
-    w = fw_; h = fh_; target = presentTarget_;
-    return data && w > 0 && h > 0 && !data->empty();
+    f = { presentFrame_, fw_, fh_, presentTarget_, presentNv12_, presentSerial_ };
+    return f.data && f.w > 0 && f.h > 0 && !f.data->empty();
 }
 
 bool ClientSession::frameSize(int& w, int& h) {

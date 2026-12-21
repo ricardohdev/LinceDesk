@@ -124,6 +124,7 @@ bool ViewerWindow::create() {
                             X, Y, W, H, owner_, nullptr, hInst_, this);
     if (!hwnd_) return false;
 
+    video_.create(hwnd_, hInst_);
     startSession();
     showToast(L"Conectado. Clique na imagem para controlar o computador remoto.", 1, 5000);
     hintUntil_ = net::nowMs() + 12000;
@@ -161,6 +162,7 @@ void ViewerWindow::startSession() {
     cbs.onCursor = [this](const ClientCursor& c) {
         if (hwnd_) PostMessageW(hwnd_, kMsgClientCursor, 0, reinterpret_cast<LPARAM>(new ClientCursor(c)));
     };
+    session_->setNv12Output(video_.active());
     session_->start(std::move(cbs));
 }
 
@@ -196,7 +198,7 @@ void ViewerWindow::showToast(const std::wstring& text, int kind, uint64_t durati
     toastUntil_ = net::nowMs() + durationMs;
     statusDirty_ = true;
     if (!hwnd_) return;
-    if (fullscreen_) InvalidateRect(hwnd_, nullptr, FALSE);
+    if (fullscreen_) invalidateAll();
     else if (statusRect_.right > statusRect_.left) InvalidateRect(hwnd_, &statusRect_, FALSE);
 }
 
@@ -219,25 +221,64 @@ RECT ViewerWindow::overlayRect(HDC hdc) const {
     return r;
 }
 
+// Draws the overlay text to overlayBits_ (BGRA), only when something changed.
+void ViewerWindow::renderOverlay(int w, int h) {
+    const std::wstring text = overlayText();
+    const uint32_t color = !reconnecting_ && toastKind_ == 1 ? 0xD7E2F2 : (reconnecting_ || toastKind_ == 2 ? 0xFDE68A : 0xFCA5A5);
+    const std::wstring key = text + L'|' + std::to_wstring(color) + L'|' + std::to_wstring(w) + L'x' + std::to_wstring(h);
+    if (key == overlayKey_) return;
+    overlayKey_ = key;
+    overlayBits_.assign(size_t(w) * h * 4, 255);
+    Bitmap bmp(w, h, w * 4, PixelFormat32bppRGB, overlayBits_.data());
+    Graphics g(&bmp);
+    g.SetTextRenderingHint(TextRenderingHintAntiAliasGridFit);
+    SolidBrush bg(theme::col(0x0D1728));
+    g.FillRectangle(&bg, 0, 0, w, h);
+    theme::drawText(g, text, RectF(S(8), 0, float(w) - S(16), float(h)), S(14), theme::col(color), theme::F_REG, 1, 1, true);
+    g.Flush(FlushIntentionSync);
+}
+
 void ViewerWindow::paintOverlay(HDC hdc, const RECT& r) {
     const int w = int(r.right - r.left), h = int(r.bottom - r.top);
     if (w <= 0 || h <= 0) return;
-    HDC mem = CreateCompatibleDC(hdc);
-    HBITMAP bmp = CreateCompatibleBitmap(hdc, w, h);
-    HGDIOBJ old = SelectObject(mem, bmp);
-    {
-        Graphics g(mem);
-        g.SetTextRenderingHint(TextRenderingHintAntiAliasGridFit);
-        SolidBrush bg(theme::col(0x0D1728));
-        g.FillRectangle(&bg, 0, 0, w, h);
-        theme::drawText(g, overlayText(), RectF(S(8), 0, float(w) - S(16), float(h)), S(14),
-                        theme::col(!reconnecting_ && toastKind_ == 1 ? 0xD7E2F2 : (reconnecting_ || toastKind_ == 2 ? 0xFDE68A : 0xFCA5A5)), theme::F_REG, 1, 1, true);
-        g.Flush();
+    renderOverlay(w, h);
+    blitDib1to1(hdc, r.left, r.top, w, h, overlayBits_.data(), w, h);
+}
+
+void ViewerWindow::invalidateAll() {
+    if (!hwnd_) return;
+    InvalidateRect(hwnd_, nullptr, FALSE);
+    drawVideo();
+}
+
+// Direct3D path: shows the newest picture right away, without waiting for WM_PAINT.
+void ViewerWindow::drawVideo() {
+    if (!hwnd_ || !video_.active()) return;
+    const uint64_t t0 = net::nowUs();
+    VideoFrame f;
+    if (session_) session_->snapshotVideo(f); // keeps the last picture while reconnecting
+    if (f.data && (f.w != frameW_ || f.h != frameH_)) f.data.reset(); // onFrame updates the layout first
+    VideoView::Overlay ov;
+    if (!overlayText().empty()) {
+        HDC dc = GetDC(hwnd_);
+        const RECT r = overlayRect(dc);
+        ReleaseDC(hwnd_, dc);
+        ov = { &overlayBits_, int(r.left - viewRect_.left), int(r.top - viewRect_.top), int(r.right - r.left), int(r.bottom - r.top) };
+        if (ov.w > 0 && ov.h > 0) renderOverlay(ov.w, ov.h);
     }
-    BitBlt(hdc, r.left, r.top, w, h, mem, 0, 0, SRCCOPY);
-    SelectObject(mem, old);
-    DeleteObject(bmp);
-    DeleteDC(mem);
+    if (video_.draw(f, viewRect_, imageRect_, ov)) {
+        if (f.data) countRendered(f.serial, double(net::nowUs() - t0) / 1000.0, 0.0);
+        return;
+    }
+    // Driver reset or removed: try once more, then keep drawing with GDI.
+    video_.destroy();
+    if (videoRetries_++ < 3 && video_.create(hwnd_, hInst_)) {
+        if (logFn_) logFn_(L"Direct3D reiniciado.");
+    } else if (logFn_) {
+        logFn_(L"Direct3D indisponível; usando o desenho compatível.");
+    }
+    if (session_) session_->setNv12Output(video_.active());
+    InvalidateRect(hwnd_, nullptr, FALSE);
 }
 
 void ViewerWindow::releaseChrome() {
@@ -506,57 +547,64 @@ void ViewerWindow::paint(HDC hdc) {
     if (W <= 0 || H <= 0) return;
     const uint64_t paintT0 = net::nowUs();
 
-    const RECT toast = overlayRect(hdc);
-    const int clipState = SaveDC(hdc);
-    if (toast.right > toast.left) ExcludeClipRect(hdc, toast.left, toast.top, toast.right, toast.bottom);
-
-    // Viewport background (repainted without flicker; chrome is blitted from cached bitmaps).
-    RECT vr = viewRect_;
-    {
-        // Fill only the letterbox area: painting under the image first caused a dark flash (flicker) on every frame.
-        int saved = SaveDC(hdc);
-        if (frameW_ > 0 && frameH_ > 0 && imageRect_.right > imageRect_.left && imageRect_.bottom > imageRect_.top && session_) {
-            ExcludeClipRect(hdc, imageRect_.left, imageRect_.top, imageRect_.right, imageRect_.bottom);
-        }
-        HBRUSH vb = CreateSolidBrush(RGB(4, 7, 13));
-        FillRect(hdc, &vr, vb);
-        DeleteObject(vb);
-        RestoreDC(hdc, saved);
-    }
-
     double scaleMs = 0.0;
     bool hasFrame = false;
-    if (frameW_ > 0 && frameH_ > 0 && imageRect_.right > imageRect_.left && imageRect_.bottom > imageRect_.top && session_) {
-        std::shared_ptr<const std::vector<uint8_t>> snap;
-        int sw = 0, sh = 0, st = 0;
-        if (session_->snapshotFrame(snap, sw, sh, st) && snap) {
-            int dx = int(imageRect_.left), dy = int(imageRect_.top);
-            int dw = int(imageRect_.right - imageRect_.left), dh = int(imageRect_.bottom - imageRect_.top);
-            if (sw == dw && sh == dh) {
-                blitDib1to1(hdc, dx, dy, dw, dh, snap->data(), sw, sh);
-                hasFrame = true;
-            } else { // also covers a frame of a new size that arrived before the layout was updated
-                // Fast software resampling (AVX2 area/bilinear + up to 4 threads) instead of slow HALFTONE.
-                uint64_t s0 = profile_ ? net::nowUs() : 0;
-                scaledBuf_.resize(size_t(dw) * size_t(dh) * 4);
-                scaler_.resize(snap->data(), sw, sh, scaledBuf_.data(), dw, dh);
-                if (profile_) scaleMs = double(net::nowUs() - s0) / 1000.0;
-                blitDib1to1(hdc, dx, dy, dw, dh, scaledBuf_.data(), dw, dh);
-                hasFrame = true;
+    uint64_t serial = 0;
+    // The Direct3D child covers the view; status bar updates alone must not redraw the picture either.
+    if (!video_.hasPicture() && RectVisible(hdc, &viewRect_)) {
+        const RECT toast = overlayRect(hdc);
+        const int clipState = SaveDC(hdc);
+        if (toast.right > toast.left) ExcludeClipRect(hdc, toast.left, toast.top, toast.right, toast.bottom);
+
+        // Viewport background (repainted without flicker; chrome is blitted from cached bitmaps).
+        RECT vr = viewRect_;
+        {
+            // Fill only the letterbox area: painting under the image first caused a dark flash (flicker) on every frame.
+            int saved = SaveDC(hdc);
+            if (frameW_ > 0 && frameH_ > 0 && imageRect_.right > imageRect_.left && imageRect_.bottom > imageRect_.top && session_) {
+                ExcludeClipRect(hdc, imageRect_.left, imageRect_.top, imageRect_.right, imageRect_.bottom);
+            }
+            HBRUSH vb = CreateSolidBrush(RGB(4, 7, 13));
+            FillRect(hdc, &vr, vb);
+            DeleteObject(vb);
+            RestoreDC(hdc, saved);
+        }
+
+        if (frameW_ > 0 && frameH_ > 0 && imageRect_.right > imageRect_.left && imageRect_.bottom > imageRect_.top && session_) {
+            std::shared_ptr<const std::vector<uint8_t>> snap;
+            int sw = 0, sh = 0, st = 0;
+            VideoFrame vf;
+            if (session_->snapshotVideo(vf)) serial = vf.serial;
+            vf.data.reset();
+            if (session_->snapshotFrame(snap, sw, sh, st) && snap) {
+                int dx = int(imageRect_.left), dy = int(imageRect_.top);
+                int dw = int(imageRect_.right - imageRect_.left), dh = int(imageRect_.bottom - imageRect_.top);
+                if (sw == dw && sh == dh) {
+                    blitDib1to1(hdc, dx, dy, dw, dh, snap->data(), sw, sh);
+                    hasFrame = true;
+                } else { // also covers a frame of a new size that arrived before the layout was updated
+                    // Fast software resampling (AVX2 area/bilinear + up to 4 threads) instead of slow HALFTONE.
+                    uint64_t s0 = profile_ ? net::nowUs() : 0;
+                    scaledBuf_.resize(size_t(dw) * size_t(dh) * 4);
+                    scaler_.resize(snap->data(), sw, sh, scaledBuf_.data(), dw, dh);
+                    if (profile_) scaleMs = double(net::nowUs() - s0) / 1000.0;
+                    blitDib1to1(hdc, dx, dy, dw, dh, scaledBuf_.data(), dw, dh);
+                    hasFrame = true;
+                }
             }
         }
-    }
-    if (!hasFrame) {
-        Graphics g(hdc);
-        g.SetTextRenderingHint(TextRenderingHintAntiAliasGridFit);
-        theme::drawText(g, L"Aguardando a primeira imagem do computador remoto…",
-                        RectF(float(vr.left), float(vr.top), float(vr.right - vr.left), float(vr.bottom - vr.top)),
-                        S(15), theme::col(theme::kTextDim), theme::F_REG, 1, 1, false);
-        g.Flush();
-    }
+        if (!hasFrame) {
+            Graphics g(hdc);
+            g.SetTextRenderingHint(TextRenderingHintAntiAliasGridFit);
+            theme::drawText(g, L"Aguardando a primeira imagem do computador remoto…",
+                            RectF(float(vr.left), float(vr.top), float(vr.right - vr.left), float(vr.bottom - vr.top)),
+                            S(15), theme::col(theme::kTextDim), theme::F_REG, 1, 1, false);
+            g.Flush();
+        }
 
-    RestoreDC(hdc, clipState);
-    if (toast.right > toast.left) paintOverlay(hdc, toast);
+        RestoreDC(hdc, clipState);
+        if (toast.right > toast.left) paintOverlay(hdc, toast);
+    }
 
     if (!fullscreen_) {
         ensureChrome(hdc, W, H);
@@ -564,7 +612,14 @@ void ViewerWindow::paint(HDC hdc) {
         if (chromeStatusDC_) BitBlt(hdc, 0, H - chromeSh_, chromeW_, chromeSh_, chromeStatusDC_, 0, 0, SRCCOPY);
     }
 
-    if (hasFrame) {
+    if (hasFrame) countRendered(serial, double(net::nowUs() - paintT0) / 1000.0, scaleMs);
+}
+
+// Statistics of new pictures shown (repaints of the same one do not count).
+void ViewerWindow::countRendered(uint64_t serial, double paintMs, double scaleMs) {
+    if (serial == lastSerial_) return;
+    lastSerial_ = serial;
+    {
         uint64_t now = net::nowMs();
         if (renderedWindowStart_ == 0) renderedWindowStart_ = now;
         ++renderedFramesWindow_;
@@ -577,7 +632,7 @@ void ViewerWindow::paint(HDC hdc) {
         if (profile_) {
             if (profileStart_ == 0) profileStart_ = now;
             ++profileFrames_;
-            profilePaintMs_ += double(net::nowUs() - paintT0) / 1000.0;
+            profilePaintMs_ += paintMs;
             profileScaleMs_ += scaleMs;
             if (now - profileStart_ >= 2000) {
                 double secs = double(now - profileStart_) / 1000.0;
@@ -718,7 +773,7 @@ void ViewerWindow::enterFullscreen() {
                  SWP_FRAMECHANGED | SWP_SHOWWINDOW);
     computeLayout();
     showToast(L"Tela cheia — pressione F11 para sair", 1, 4000);
-    InvalidateRect(hwnd_, nullptr, FALSE);
+    invalidateAll();
 }
 
 void ViewerWindow::exitFullscreen() {
@@ -732,7 +787,7 @@ void ViewerWindow::exitFullscreen() {
     panX_ = panY_ = 0;
     computeLayout();
     toolbarDirty_ = statusDirty_ = true;
-    InvalidateRect(hwnd_, nullptr, FALSE);
+    invalidateAll();
     SetForegroundWindow(hwnd_);
     SetFocus(hwnd_);
 }
@@ -810,8 +865,10 @@ void ViewerWindow::applyRemoteClipboard(const std::wstring& text) {
 void ViewerWindow::onFrame() {
     framePosted_ = false;
     int w = 0, h = 0, t = 0;
-    std::shared_ptr<const std::vector<uint8_t>> snap;
-    if (!session_ || !session_->snapshotFrame(snap, w, h, t)) return;
+    VideoFrame f;
+    if (!session_ || !session_->snapshotVideo(f)) return;
+    w = f.w; h = f.h; t = f.target;
+    f.data.reset(); // lets the receive thread reuse the buffer
     if (t >= 0 && t < int(info_.targets.size())) info_.currentTarget = t;
     bool resized = (w != frameW_ || h != frameH_);
     frameW_ = w;
@@ -819,7 +876,9 @@ void ViewerWindow::onFrame() {
     if (resized) {
         computeLayout();
         toolbarDirty_ = statusDirty_ = true;
-        InvalidateRect(hwnd_, nullptr, FALSE);
+        invalidateAll();
+    } else if (video_.active()) {
+        drawVideo();
     } else {
         InvalidateRect(hwnd_, &viewRect_, FALSE);
     }
@@ -895,7 +954,7 @@ void ViewerWindow::startReconnect() {
     session_->close();
     reconnecting_ = true;
     toolbarDirty_ = statusDirty_ = true;
-    InvalidateRect(hwnd_, nullptr, FALSE);
+    invalidateAll();
 
     auto cancel = std::make_shared<std::atomic<bool>>(false);
     reconnectCancel_ = cancel;
@@ -944,7 +1003,7 @@ void ViewerWindow::finishReconnect(ReconnectResult& r) {
     if (logFn_) logFn_(L"Reconectado a " + (info_.hostName.empty() ? address_ : info_.hostName) + L".");
     computeLayout();
     toolbarDirty_ = statusDirty_ = true;
-    InvalidateRect(hwnd_, nullptr, FALSE);
+    invalidateAll();
 }
 
 void ViewerWindow::chooseMonitor() {
@@ -1004,7 +1063,7 @@ void ViewerWindow::onToolbarClick(int id) {
             computeLayout();
             layoutButtons();
             toolbarDirty_ = statusDirty_ = true;
-            InvalidateRect(hwnd_, nullptr, FALSE);
+            invalidateAll();
             break;
         case BTN_FULL: toggleFullscreen(); break;
         case BTN_FILE: sendFileFlow(); break;
@@ -1106,12 +1165,13 @@ LRESULT ViewerWindow::proc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
             SetWindowPos(hwnd, nullptr, suggested->left, suggested->top, suggested->right - suggested->left,
                          suggested->bottom - suggested->top, SWP_NOZORDER | SWP_NOACTIVATE);
             computeLayout();
-            InvalidateRect(hwnd, nullptr, FALSE);
+            invalidateAll();
             return 0;
         }
         case WM_SIZE: {
             computeLayout();
             toolbarDirty_ = statusDirty_ = true;
+            drawVideo();
             // Paint now: WM_PAINT is starved while the border is being dragged.
             RedrawWindow(hwnd, nullptr, nullptr, RDW_INVALIDATE | RDW_UPDATENOW);
             return 0;
@@ -1137,7 +1197,7 @@ LRESULT ViewerWindow::proc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
                 if (!toastText_.empty() && now >= toastUntil_) {
                     toastText_.clear();
                     statusDirty_ = true;
-                    if (fullscreen_) InvalidateRect(hwnd, nullptr, FALSE);
+                    if (fullscreen_) invalidateAll();
                 }
                 if (fullscreen_) break;
                 // Refresh cached chrome: status bar 4x/s (fps, mbps, toast timer) and toolbar 1x/s (latency).
@@ -1192,7 +1252,7 @@ LRESULT ViewerWindow::proc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
             showToast(L"A tela do computador remoto mudou; imagem reajustada.", 1, 3500);
             computeLayout();
             toolbarDirty_ = true;
-            InvalidateRect(hwnd, nullptr, FALSE);
+            invalidateAll();
             return 0;
         }
         case kMsgClientNotice: {
@@ -1269,7 +1329,7 @@ LRESULT ViewerWindow::proc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
             pos = std::clamp(pos, 0, maxScroll);
             if (horizontal) panX_ = pos; else panY_ = pos;
             computeLayout();
-            InvalidateRect(hwnd, &viewRect_, FALSE);
+            invalidateAll();
             return 0;
         }
         case WM_MOUSEMOVE:
@@ -1361,6 +1421,7 @@ LRESULT ViewerWindow::proc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
         case WM_DESTROY:
             KillTimer(hwnd, 1);
             releaseChrome();
+            video_.destroy();
             RemoveClipboardFormatListener(hwnd);
             DragAcceptFiles(hwnd, FALSE);
             return 0;

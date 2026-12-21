@@ -746,7 +746,7 @@ bool Decoder::init(int codedW, int codedH, std::wstring& err) {
     return true;
 }
 
-bool Decoder::decode(const uint8_t* data, size_t len, int outW, int outH, uint8_t* bgra, bool& got) {
+bool Decoder::decode(const uint8_t* data, size_t len, int outW, int outH, uint8_t* out, bool& got, bool nv12) {
     Impl& m = *p_;
     got = false;
     if (!m.mft || len == 0) return false;
@@ -811,7 +811,15 @@ bool Decoder::decode(const uint8_t* data, size_t len, int outW, int outH, uint8_
                         int h = std::min<int>(outH, int(m.outH));
                         const uint8_t* yp = base;
                         const uint8_t* uvp = base + size_t(pitch) * m.outH;
-                        nv12ToBgra(yp, pitch, uvp, pitch, w, h, bgra, outW * 4);
+                        if (nv12) {
+                            const int uvRow = (outW + 1) / 2 * 2;
+                            uint8_t* uv = out + size_t(outW) * outH;
+                            for (int y = 0; y < h; ++y) memcpy(out + size_t(y) * outW, yp + size_t(y) * pitch, size_t(w));
+                            for (int y = 0; y < (h + 1) / 2; ++y)
+                                memcpy(uv + size_t(y) * uvRow, uvp + size_t(y) * pitch, size_t((w + 1) / 2) * 2);
+                        } else {
+                            nv12ToBgra(yp, pitch, uvp, pitch, w, h, out, outW * 4);
+                        }
                         got = true;
                     }
                     if (locked2d) b2->Unlock2D();

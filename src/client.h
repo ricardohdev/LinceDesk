@@ -47,6 +47,14 @@ struct ClientCallbacks {
     std::function<void(const ClientCursor&)> onCursor;
 };
 
+// Immutable picture shared with the receive thread. serial is unique within the process.
+struct VideoFrame {
+    std::shared_ptr<const std::vector<uint8_t>> data;
+    int w = 0, h = 0, target = 0;
+    bool nv12 = false; // otherwise BGRA
+    uint64_t serial = 0;
+};
+
 class ClientSession {
 public:
     ClientSession();
@@ -79,6 +87,9 @@ public:
     bool sendFile(const std::wstring& path, std::wstring& err);
 
     // Frame access: the receiver publishes an immutable snapshot; the UI never blocks the receive thread.
+    // Latest picture as BGRA. snapshotVideo returns it as received, which may be NV12 after setNv12Output(true).
+    bool snapshotVideo(VideoFrame& f);
+    void setNv12Output(bool v) { nv12Out_ = v; }
     bool snapshotFrame(std::shared_ptr<const std::vector<uint8_t>>& data, int& w, int& h, int& target);
     bool frameSize(int& w, int& h);
     int currentTarget();
@@ -93,7 +104,7 @@ private:
     void handleMessage(uint16_t type, std::vector<uint8_t>& payload, bool& keepGoing);
     bool applyFrame(std::vector<uint8_t>& payload);
     bool applyH264(std::vector<uint8_t>& payload);
-    void publishFrame(std::shared_ptr<std::vector<uint8_t>> frame, int target);
+    void publishFrame(std::shared_ptr<std::vector<uint8_t>> frame, int target, bool nv12);
     std::shared_ptr<std::vector<uint8_t>> freeFrame(size_t bytes);
     void handleFileMessage(uint16_t type, std::vector<uint8_t>& payload);
     void writeFileMessage(uint16_t type, std::vector<uint8_t>& payload);
@@ -129,6 +140,9 @@ private:
     std::mutex frameMx_;
     std::shared_ptr<std::vector<uint8_t>> rxFrame_;
     std::shared_ptr<std::vector<uint8_t>> presentFrame_;
+    bool presentNv12_ = false;
+    uint64_t presentSerial_ = 0;
+    std::atomic<bool> nv12Out_{false};
     int rxW_ = 0, rxH_ = 0; // rx thread only
     int fw_ = 0, fh_ = 0;
     int presentTarget_ = 0;

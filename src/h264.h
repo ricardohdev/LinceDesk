@@ -58,13 +58,16 @@ public:
     int codedWidth() const;
     int codedHeight() const;
 
-    // Decodes one access unit. When a picture comes out, writes outW x outH BGRA (top-down) into bgra and sets got.
-    bool decode(const uint8_t* data, size_t len, int outW, int outH, uint8_t* bgra, bool& got);
+    // Decodes one access unit. When a picture comes out, writes it to out and sets got: outW x outH BGRA (top-down)
+    // or, with nv12, nv12Size(outW, outH) bytes: the Y plane followed by the UV plane, without padding.
+    bool decode(const uint8_t* data, size_t len, int outW, int outH, uint8_t* out, bool& got, bool nv12 = false);
 
 private:
     struct Impl;
     Impl* p_;
 };
+
+inline size_t nv12Size(int w, int h) { return size_t(w) * h + size_t((w + 1) / 2) * 2 * ((h + 1) / 2); }
 
 // Color conversion helpers (exposed for tests).
 void bgraToNv12(const uint8_t* src, int srcStride, int w, int h,

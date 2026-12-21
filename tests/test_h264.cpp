@@ -117,6 +117,20 @@ int main() {
             if (i >= 3) minPsnr = std::min(minPsnr, lastPsnr);
         }
     }
+    // The NV12 output (drawn by the video card) must be the same picture as the BGRA one, odd sizes included.
+    {
+        h264::Encoder e2;
+        h264::Decoder a, b;
+        const int ow = 641, oh = 361;
+        std::vector<uint8_t> s2(size_t(ow) * oh * 4), o1(s2.size()), o2(s2.size()), nv(h264::nv12Size(ow, oh));
+        makeFrame(s2, ow, oh, 0);
+        bool key = false, g1 = false, g2 = false;
+        bool ok = e2.init(ow, oh, fps, 4000, err) && a.init(e2.codedWidth(), e2.codedHeight(), err) && b.init(e2.codedWidth(), e2.codedHeight(), err) &&
+                  e2.encode(s2.data(), ow * 4, true, au, key) && a.decode(au.data(), au.size(), ow, oh, o1.data(), g1) &&
+                  b.decode(au.data(), au.size(), ow, oh, nv.data(), g2, true) && g1 && g2;
+        if (ok) h264::nv12ToBgra(nv.data(), ow, nv.data() + size_t(ow) * oh, ow + 1, ow, oh, o2.data(), ow * 4);
+        check(ok && o1 == o2, "saida NV12 igual a BGRA");
+    }
     std::printf("      quadros decodificados: %d de %d | keyframes: %d\n", decoded, frames, keyCount);
     std::printf("      tamanho medio: %.1f KB/quadro (%.2f Mbps a %d fps)\n", double(totalBytes) / frames / 1024.0,
                 double(totalBytes) * 8.0 / frames * fps / 1e6, fps);

@@ -3,6 +3,7 @@
 #include "events.h"
 #include "ui_theme.h"
 #include "scaler.h"
+#include "videoview.h"
 #include <functional>
 #include <memory>
 #include <set>
@@ -83,6 +84,10 @@ private:
     bool overRemoteImage(int x, int y) const;
     std::wstring overlayText() const;
     void paintOverlay(HDC hdc, const RECT& r);
+    void renderOverlay(int w, int h);
+    void invalidateAll();
+    void drawVideo();
+    void countRendered(uint64_t serial, double paintMs, double scaleMs);
     RECT overlayRect(HDC hdc) const; // empty when there is nothing to show
 
     HINSTANCE hInst_ = nullptr;
@@ -105,6 +110,11 @@ private:
     LONG_PTR savedStyle_ = 0, savedExStyle_ = 0;
     int panX_ = 0, panY_ = 0;
     int maxScrollX_ = 0, maxScrollY_ = 0;
+    VideoView video_;     // Direct3D; the members below serve the GDI fallback
+    int videoRetries_ = 0;
+    uint64_t lastSerial_ = 0;
+    std::vector<uint8_t> overlayBits_;
+    std::wstring overlayKey_;
     FastScaler scaler_;
     std::vector<uint8_t> scaledBuf_;
     // Cached GDI+ chrome (toolbar + status bar) so per-frame paints are pure GDI blits.
