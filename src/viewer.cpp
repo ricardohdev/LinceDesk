@@ -179,18 +179,7 @@ LRESULT CALLBACK ViewerWindow::wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARA
     return DefWindowProcW(hwnd, msg, wParam, lParam);
 }
 
-void ViewerWindow::setDarkTitleBar() {
-    HMODULE dwm = LoadLibraryW(L"dwmapi.dll");
-    if (!dwm) return;
-    typedef HRESULT (WINAPI *DwmSetWindowAttributeFn)(HWND, DWORD, LPCVOID, DWORD);
-    auto fn = reinterpret_cast<DwmSetWindowAttributeFn>(reinterpret_cast<void*>(GetProcAddress(dwm, "DwmSetWindowAttribute")));
-    if (fn) {
-        BOOL dark = TRUE;
-        fn(hwnd_, 20, &dark, sizeof(dark));
-        fn(hwnd_, 19, &dark, sizeof(dark));
-    }
-    FreeLibrary(dwm);
-}
+void ViewerWindow::setDarkTitleBar() { theme::applyTitleBar(hwnd_); }
 
 void ViewerWindow::showToast(const std::wstring& text, int kind, uint64_t durationMs) {
     toastText_ = text;
@@ -232,7 +221,7 @@ void ViewerWindow::renderOverlay(int w, int h) {
     Bitmap bmp(w, h, w * 4, PixelFormat32bppRGB, overlayBits_.data());
     Graphics g(&bmp);
     g.SetTextRenderingHint(TextRenderingHintAntiAliasGridFit);
-    SolidBrush bg(theme::col(0x0D1728));
+    SolidBrush bg(theme::col(theme::kPanel));
     g.FillRectangle(&bg, 0, 0, w, h);
     theme::drawText(g, text, RectF(S(8), 0, float(w) - S(16), float(h)), S(14), theme::col(color), theme::F_REG, 1, 1, true);
     g.Flush(FlushIntentionSync);
@@ -445,7 +434,7 @@ bool ViewerWindow::mapPoint(int x, int y, bool clampToImage, uint16_t& nx, uint1
 
 void ViewerWindow::paintToolbar(Graphics& g, int W) {
     int th = int(toolbarRect_.bottom - toolbarRect_.top);
-    SolidBrush bg(theme::col(0x0D1728));
+    SolidBrush bg(theme::col(theme::kPanel));
     g.FillRectangle(&bg, 0, 0, W, th);
     Pen line(theme::col(theme::kBorder), 1.0f);
     g.DrawLine(&line, 0.0f, float(th) - 0.5f, float(W), float(th) - 0.5f);
@@ -464,7 +453,7 @@ void ViewerWindow::paintToolbar(Graphics& g, int W) {
     if (rtt >= 0) sub += L"  •  " + std::to_wstring(rtt) + L" ms";
     else sub += L"  •  conectando…";
     theme::drawText(g, host, RectF(textX, S(5), avail, S(22)), S(15), theme::col(theme::kText), theme::F_BOLD, 0, 0, true, L"Segoe UI Semibold");
-    theme::drawText(g, sub, RectF(textX, S(25), avail, S(18)), S(11.5f), theme::col(theme::kTextDim), theme::F_REG, 0, 0, true);
+    theme::drawText(g, sub, RectF(textX, S(25), avail, S(18)), S(11.5f), theme::col(theme::kTextDim), theme::F_REG, 0, 0, true, theme::monoFont());
     (void)rightLimit;
 
     for (auto& b : buttons_) {
@@ -477,9 +466,9 @@ void ViewerWindow::paintToolbar(Graphics& g, int W) {
             border = theme::col(hover ? 0xB33A4A : 0x5A2A34);
             text = theme::col(0xFECACA);
         } else if (active) {
-            fill = theme::col(hover ? 0x15423F : 0x103634);
-            border = theme::col(0x2DD4BF, 170);
-            text = theme::col(0xA7F3E9);
+            fill = theme::col(hover ? 0x1E4272 : theme::kPrimaryBg);
+            border = theme::col(theme::kPrimary, 190);
+            text = theme::col(0xCFE6FF);
         } else {
             fill = theme::col(hover ? 0x1D2D49 : 0x15223A);
             border = theme::col(hover ? 0x35507A : 0x243755);
@@ -501,7 +490,7 @@ void ViewerWindow::paintStatus(Graphics& g, int W, int H) {
     int sh = int(statusRect_.bottom - statusRect_.top);
     if (sh <= 0) return;
     int top = 0; // drawn into a cached bitmap of height sh (blitted at the bottom of the window)
-    SolidBrush bg(theme::col(0x080F1C));
+    SolidBrush bg(theme::col(theme::kBgDeep));
     g.FillRectangle(&bg, 0, top, W, sh);
     Pen line(theme::col(theme::kBorderSoft), 1.0f);
     g.DrawLine(&line, 0.0f, float(top) + 0.5f, float(W), float(top) + 0.5f);
@@ -510,7 +499,7 @@ void ViewerWindow::paintStatus(Graphics& g, int W, int H) {
     float textTop = cy - S(9);
     float x = S(16);
     const wchar_t* state = reconnecting_ ? L"Reconectando" : L"Conectado";
-    const uint32_t stateCol = reconnecting_ ? 0xFDE68A : 0x86EFAC;
+    const uint32_t stateCol = reconnecting_ ? 0xFDE68A : theme::kAccentText;
     theme::fillCircle(g, x + S(4), cy, S(3.2f), theme::col(reconnecting_ ? stateCol : theme::kSuccess));
     x += S(14);
     theme::drawText(g, state, RectF(x, textTop, S(100), S(18)), fh, theme::col(stateCol), theme::F_BOLD, 0, 0, false, L"Segoe UI Semibold");
@@ -524,10 +513,10 @@ void ViewerWindow::paintStatus(Graphics& g, int W, int H) {
     Color rightCol = theme::col(theme::kTextMute);
     if (!toastText_.empty() && now < toastUntil_) {
         right = toastText_;
-        rightCol = theme::col(toastKind_ == 1 ? 0x86EFAC : (toastKind_ == 2 ? 0xFDE68A : 0xFCA5A5));
+        rightCol = theme::col(toastKind_ == 1 ? theme::kAccentText : (toastKind_ == 2 ? 0xFDE68A : 0xFCA5A5));
     } else if (!transferText_.empty()) {
         right = transferText_;
-        rightCol = theme::col(0x99F6E4);
+        rightCol = theme::col(theme::kPrimaryText);
     } else if (now < hintUntil_) {
         right = L"F11: tela cheia  •  Ctrl+Alt+End: Ctrl+Alt+Del  •  arraste arquivos para enviar";
     } else {

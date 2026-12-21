@@ -123,6 +123,8 @@ private:
     bool suppressEditEvents_ = false;
 
     HWND edits_[6] = {};
+    HICON logo_ = nullptr; // program icon at the sidebar size
+    int logoPx_ = 0;
     HFONT editFont_ = nullptr;
     HFONT passFont_ = nullptr;
     HBRUSH editBrush_ = nullptr;

@@ -6,6 +6,7 @@
 #include <shellapi.h>
 #include <shlwapi.h>
 #include <algorithm>
+#include <cmath>
 #include <cstdarg>
 #include <cstdio>
 #include <cwchar>
@@ -38,20 +39,6 @@ std::wstring trimW(const std::wstring& s) {
     return s.substr(a, b - a);
 }
 
-void applyDarkTitleBar(HWND hwnd) {
-    HMODULE dwm = LoadLibraryW(L"dwmapi.dll");
-    if (!dwm) return;
-    typedef HRESULT (WINAPI *DwmSetWindowAttributeFn)(HWND, DWORD, LPCVOID, DWORD);
-    auto fn = reinterpret_cast<DwmSetWindowAttributeFn>(reinterpret_cast<void*>(GetProcAddress(dwm, "DwmSetWindowAttribute")));
-    if (fn) {
-        BOOL dark = TRUE;
-        fn(hwnd, 20, &dark, sizeof(dark));
-        fn(hwnd, 19, &dark, sizeof(dark));
-    }
-    FreeLibrary(dwm);
-}
-
-
 LRESULT CALLBACK editSubclassProc(HWND h, UINT msg, WPARAM w, LPARAM l, UINT_PTR, DWORD_PTR) {
     if (msg == WM_SETFOCUS) {
         LRESULT r = DefSubclassProc(h, msg, w, l);
@@ -79,6 +66,7 @@ LauncherWindow::LauncherWindow(HINSTANCE hInst) : hInst_(hInst) {
 }
 
 LauncherWindow::~LauncherWindow() {
+    if (logo_) DestroyIcon(logo_);
     // The update worker only uses its own local data and PostMessage(hwnd); safe to detach on exit.
     if (connectThread_.joinable()) connectThread_.join();
     drainConnectResults();
@@ -141,7 +129,7 @@ bool LauncherWindow::create() {
     hwnd_ = CreateWindowExW(0, L"LinceDeskLauncher", L"LinceDesk — Acesso remoto na sua rede", style,
                             x, y, w, h, nullptr, nullptr, hInst_, this);
     if (!hwnd_) return false;
-    applyDarkTitleBar(hwnd_);
+    theme::applyTitleBar(hwnd_);
 
     auto makeEdit = [&](int id, DWORD extraStyle, HFONT font) -> HWND {
         HWND e = CreateWindowExW(0, L"EDIT", L"", WS_CHILD | WS_VISIBLE | WS_TABSTOP | ES_AUTOHSCROLL | extraStyle,
@@ -186,7 +174,7 @@ bool LauncherWindow::create() {
     creating_ = false;
 
     ShowWindow(hwnd_, SW_SHOW);
-    applyDarkTitleBar(hwnd_);
+    theme::applyTitleBar(hwnd_);
     UpdateWindow(hwnd_);
     if (cfg_.autoStartServer) startAutoServer();
     return true;
@@ -200,9 +188,9 @@ void LauncherWindow::updateEditFonts() {
     if (editFont_) DeleteObject(editFont_);
     if (passFont_) DeleteObject(passFont_);
     editFont_ = CreateFontW(-int(15.0f * scale_ + 0.5f), 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE, DEFAULT_CHARSET,
-                            OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, DEFAULT_PITCH | FF_DONTCARE, L"Segoe UI");
+                            OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, FIXED_PITCH | FF_MODERN, theme::monoFont());
     passFont_ = CreateFontW(-int(17.0f * scale_ + 0.5f), 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE, DEFAULT_CHARSET,
-                            OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, FIXED_PITCH | FF_MODERN, L"Consolas");
+                            OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, FIXED_PITCH | FF_MODERN, theme::monoFont());
     for (HWND e : edits_) {
         if (e) SendMessageW(e, WM_SETFONT, WPARAM(e == edits_[EDIT_HOST_PASS - EDIT_HOST_PORT] ? passFont_ : editFont_), TRUE);
     }
@@ -868,13 +856,8 @@ void LauncherWindow::drawPrimaryButton(Graphics& g, float x, float y, float w, f
         drawText(g, label, r, fontSize, col(0x5E7695), F_BOLD, 1, 1, false, L"Segoe UI Semibold");
         return;
     }
-    Color c1 = col(hover ? 0x5EEAD4 : 0x2DD4BF);
-    Color c2 = col(hover ? 0x60A5FA : 0x38BDF8);
-    if (hover) {
-        fillRound(g, RectF(x - 2, y - 2, w + 4, h + 4), 12.0f, col(0x2DD4BF, 40));
-    }
-    fillGradientRound(g, r, 10.0f, c1, c2, 0.0f);
-    drawText(g, label, r, fontSize, col(0x04141C), F_BOLD, 1, 1, false, L"Segoe UI Semibold");
+    fillRound(g, r, 10.0f, col(hover ? kPrimaryHi : kPrimary));
+    drawText(g, label, r, fontSize, col(kOnPrimary), F_BOLD, 1, 1, false, L"Segoe UI Semibold");
 }
 
 void LauncherWindow::drawButton(Graphics& g, float x, float y, float w, float h, const std::wstring& label,
@@ -900,7 +883,7 @@ void LauncherWindow::drawButton(Graphics& g, float x, float y, float w, float h,
 void LauncherWindow::drawFieldBg(Graphics& g, float x, float y, float w, float h, bool focused, bool disabled) {
     RectF r(x, y, w, h);
     fillRound(g, r, 9.0f, col(disabled ? 0x0B1320 : kField));
-    drawRound(g, r, 9.0f, col(disabled ? 0x172338 : (focused ? kAccent : kBorder)), focused ? 1.5f : 1.0f);
+    drawRound(g, r, 9.0f, col(disabled ? 0x172338 : (focused ? kPrimary : kBorder)), focused ? 1.5f : 1.0f);
 }
 
 void LauncherWindow::drawToggle(Graphics& g, float x, float y, float w, float h, const std::wstring& title,
@@ -908,16 +891,16 @@ void LauncherWindow::drawToggle(Graphics& g, float x, float y, float w, float h,
     if (hover && enabled) fillRound(g, RectF(x - 8, y - 2, w + 16, h + 2), 9.0f, col(0xFFFFFF, 9));
     float textW = w - 54.0f;
     Color titleCol = col(enabled ? kText : kTextMute);
-    Color subCol = col(enabled ? (hover ? kTextDim : 0x8093AD) : 0x4B5F7A);
+    Color subCol = col(enabled ? (hover ? kTextDim : 0x8FA3BE) : 0x4B5F7A);
     drawText(g, title, RectF(x, y + 3, textW, 18), 12.5f, titleCol, F_BOLD, 0, 0, true, L"Segoe UI Semibold");
     drawText(g, subtitle, RectF(x, y + 22, textW, 16), 10.5f, subCol, F_REG, 0, 0, true);
     float sw = 40.0f, sh = 22.0f;
     float sx = x + w - sw, sy = y + (h - sh) / 2.0f;
     RectF sr(sx, sy, sw, sh);
     if (on) {
-        if (enabled) fillGradientRound(g, sr, sh / 2.0f, col(hover ? 0x5EEAD4 : 0x2DD4BF), col(hover ? 0x60A5FA : 0x38BDF8), 0.0f);
+        if (enabled) fillRound(g, sr, sh / 2.0f, col(hover ? 0x5EEAD4 : kAccent));
         else fillRound(g, sr, sh / 2.0f, col(0x1C4A55));
-        fillCircle(g, sx + sw - 11.0f, sy + sh / 2.0f, 8.0f, col(enabled ? 0xFFFFFF : 0x7C93A8));
+        fillCircle(g, sx + sw - 11.0f, sy + sh / 2.0f, 8.0f, col(enabled ? kBgDeep : 0x7C93A8));
     } else {
         fillRound(g, sr, sh / 2.0f, col(0x0B1424));
         drawRound(g, sr, sh / 2.0f, col(enabled ? (hover ? 0x4A6288 : 0x314563) : 0x22314A), 1.2f);
@@ -941,13 +924,13 @@ void LauncherWindow::drawDropdown(Graphics& g, float x, float y, float w, float 
 void LauncherWindow::drawCheckbox(Graphics& g, float x, float y, bool checked, const std::wstring& label, bool hover) {
     RectF box(x, y, 18, 18);
     if (checked) {
-        fillGradientRound(g, box, 5.0f, col(0x2DD4BF), col(0x38BDF8), 0.0f);
+        fillRound(g, box, 5.0f, col(hover ? kPrimaryHi : kPrimary));
     } else {
         fillRound(g, box, 5.0f, col(kField));
         drawRound(g, box, 5.0f, col(hover ? 0x4C6B99 : 0x31476A), 1.2f);
     }
     if (checked) {
-        Pen p(col(0x04141C), 2.1f);
+        Pen p(col(kOnPrimary), 2.1f);
         p.SetStartCap(LineCapRound);
         p.SetEndCap(LineCapRound);
         p.SetLineJoin(LineJoinRound);
@@ -995,15 +978,32 @@ int LauncherWindow::drawWrapped(Graphics& g, const std::wstring& text, float x, 
 void LauncherWindow::paintSidebar(Graphics& g, float, float H) {
     SolidBrush bg(col(kSidebar));
     g.FillRectangle(&bg, 0.0f, 0.0f, kSideW, H);
-    Pen edge(col(0x15243A), 1.0f);
+    Pen edge(col(kBorder), 1.0f);
     g.DrawLine(&edge, kSideW - 0.5f, 0.0f, kSideW - 0.5f, H);
 
     // Logo mark
-    RectF logo(22, 26, 42, 42);
-    fillGradientRound(g, logo, 12.0f, col(0x2DD4BF), col(0x3B82F6), 45.0f);
-    drawText(g, L"L", RectF(22, 26, 38, 42), 25.0f, col(0xFFFFFF), F_BOLD, 1, 1, false, L"Segoe UI");
-    fillCircle(g, 53.5f, 37.5f, 3.2f, col(0xFFFFFF));
-    fillCircle(g, 53.5f, 37.5f, 1.5f, col(0x2DD4BF));
+    const int logoPx = int(std::lround(42.0f * scale_));
+    if (!logo_ || logoPx_ != logoPx) {
+        if (logo_) DestroyIcon(logo_);
+        logo_ = nullptr;
+        logoPx_ = logoPx;
+        if (FAILED(LoadIconWithScaleDown(hInst_, MAKEINTRESOURCEW(101), logoPx, logoPx, &logo_))) logo_ = nullptr;
+    }
+    if (logo_) {
+        // Faint mint light behind the logo, the only decorative glow in the program.
+        GraphicsPath glow;
+        glow.AddEllipse(RectF(1.0f, 5.0f, 84.0f, 84.0f));
+        PathGradientBrush light(&glow);
+        light.SetCenterColor(col(kAccent, 46));
+        const Color edgeColor = col(kAccent, 0);
+        int count = 1;
+        light.SetSurroundColors(&edgeColor, &count);
+        g.FillPath(&light, &glow);
+        g.Flush();
+        HDC dc = g.GetHDC();
+        DrawIconEx(dc, int(std::lround(22.0f * scale_)), int(std::lround(26.0f * scale_)), logo_, logoPx, logoPx, 0, nullptr, DI_NORMAL);
+        g.ReleaseHDC(dc);
+    }
     drawText(g, L"LinceDesk", RectF(74, 23, 150, 26), 19.0f, col(kText), F_BOLD, 0, 0, false, L"Segoe UI");
     drawText(g, L"ACESSO REMOTO LAN", RectF(74, 49, 150, 14), 9.0f, col(kTextMute), F_BOLD, 0, 0, false, L"Segoe UI Semibold");
 
@@ -1028,13 +1028,13 @@ void LauncherWindow::paintSidebar(Graphics& g, float, float H) {
         bool hover = hover_ == n.id;
         RectF r(18, n.y, 196, 46);
         if (active) {
-            fillRound(g, r, 11.0f, col(0x11253C));
-            drawRound(g, r, 11.0f, col(0x1F3D5A), 1.0f);
-            fillRound(g, RectF(20, n.y + 12, 3, 22), 1.5f, col(kAccent));
+            fillRound(g, r, 11.0f, col(kPrimaryBg));
+            drawRound(g, r, 11.0f, col(0x24508A), 1.0f);
+            fillRound(g, RectF(20, n.y + 12, 3, 22), 1.5f, col(kPrimary));
         } else if (hover) {
             fillRound(g, r, 11.0f, col(0xFFFFFF, 10));
         }
-        Color ic = active ? col(kAccent) : col(hover ? 0xDCE7F5 : 0x7E93AF);
+        Color ic = active ? col(kPrimaryText) : col(hover ? 0xDCE7F5 : 0x7E93AF);
         Color tc = active ? col(0xFFFFFF) : col(hover ? 0xE2ECF8 : 0xA9BAD1);
         drawIcon(n.icon, 48.0f, n.y + 23.0f, ic);
         drawText(g, n.label, RectF(66, n.y, 140, 46), 13.0f, tc, F_BOLD, 0, 1, true, L"Segoe UI Semibold");
@@ -1044,28 +1044,28 @@ void LauncherWindow::paintSidebar(Graphics& g, float, float H) {
     bool running = server_.isRunning();
     bool connected = server_.hasClient();
     float sy = 228.0f;
-    fillCircle(g, 30.0f, sy, 3.5f, col(running ? (connected ? 0x38BDF8 : kSuccess) : 0x4B5F7A));
+    fillCircle(g, 30.0f, sy, 3.5f, col(running ? (connected ? kPrimary : kSuccess) : 0x4B5F7A));
     std::wstring st = !running ? L"Servidor parado" : (connected ? (L"Cliente conectado") : (L"Servidor ativo  •  porta " + std::to_wstring(cfg_.port)));
-    drawText(g, st, RectF(40, sy - 9, 174, 18), 11.0f, col(running ? 0x9FB0C8 : 0x667992), F_REG, 0, 0, true);
+    drawText(g, st, RectF(40, sy - 9, 174, 18), 11.0f, col(running ? kTextDim : kTextMute), F_REG, 0, 0, true);
 
     // Update button (official GitHub releases)
 
     // Bottom security card
     float by = H - 118.0f;
-    fillRound(g, RectF(18, by, 196, 92), 13.0f, col(0x0F1A2C));
-    drawRound(g, RectF(18, by, 196, 92), 13.0f, col(0x1B2D47), 1.0f);
+    fillRound(g, RectF(18, by, 196, 92), 13.0f, col(kBgDeep));
+    drawRound(g, RectF(18, by, 196, 92), 13.0f, col(kBorder), 1.0f);
     drawGlyph(g, 0xE72E, RectF(30, by + 12, 18, 18), 12.5f, col(kAccent), 1, 1);
     drawText(g, L"Criptografia ativa", RectF(51, by + 12, 150, 18), 12.0f, col(0xE2F2FF), F_BOLD, 0, 0, false, L"Segoe UI Semibold");
     drawText(g, L"AES-256-GCM + PBKDF2", RectF(30, by + 38, 174, 15), 10.5f, col(0x8FA3BE), F_REG, 0, 0, true);
     drawText(g, L"Senha protegida (DPAPI)", RectF(30, by + 54, 174, 15), 10.5f, col(0x8FA3BE), F_REG, 0, 0, true);
-    drawText(g, L"Sem nuvem  •  sem licença", RectF(30, by + 70, 174, 15), 10.5f, col(0x7DD3FC), F_REG, 0, 0, true);
-    drawText(g, L"LinceDesk " + exeVersionString() + L"  •  rede local", RectF(24, H - 21, 186, 14), 9.5f, col(0x53657E), F_REG, 0, 0, true);
+    drawText(g, L"Nada sai da sua rede", RectF(30, by + 70, 174, 15), 10.5f, col(kAccentText), F_REG, 0, 0, true);
+    drawText(g, L"LinceDesk " + exeVersionString() + L"  •  rede local", RectF(24, H - 21, 186, 14), 9.5f, col(kTextMute), F_REG, 0, 0, true);
 }
 
 void LauncherWindow::paintHost(Graphics& g, float, float H) {
     // Header
     drawText(g, L"Este computador", RectF(kLeftX, 21, 420, 32), 25.0f, col(kText), F_BOLD, 0, 0, true, L"Segoe UI Semibold");
-    drawText(g, L"Compartilhe esta tela na rede local. Sem nuvem, sem licença, sem RDP.", RectF(kLeftX, 55, 424, 18), 12.0f, col(kTextDim), F_REG, 0, 0, true);
+    drawText(g, L"Acesso remoto rápido para a sua rede local. Sem nuvem e sem conta.", RectF(kLeftX, 55, 424, 18), 12.0f, col(kTextDim), F_REG, 0, 0, true);
     if (rdpWarning_) {
         bool hov = hover_ == H_HOST_RDP;
         RectF br(696, 28, 356, 38);
@@ -1083,12 +1083,12 @@ void LauncherWindow::paintHost(Graphics& g, float, float H) {
 
     bool ipHover = hover_ == H_HOST_IP && !addrs_.empty();
     if (!addrs_.empty()) {
-        drawText(g, wide(addrs_[0].ip), RectF(kLeftX + 18, kCardAY + 30, 330, 36), 25.0f, col(ipHover ? 0x99F6E4 : kText), F_BOLD, 0, 0, true, L"Segoe UI");
+        drawText(g, wide(addrs_[0].ip), RectF(kLeftX + 18, kCardAY + 30, 330, 36), 25.0f, col(ipHover ? kPrimaryText : kText), F_BOLD, 0, 0, true, monoFont());
         std::wstring sub = addrs_[0].adapter + (ipHover ? L"  •  clique para copiar" : L"  •  endereço para conexão");
         if (addrs_.size() > 1) {
             sub += L"  •  +" + std::to_wstring(addrs_.size() - 1) + L" endereço(s)";
         }
-        drawText(g, sub, RectF(kLeftX + 18, kCardAY + 67, 348, 18), 11.0f, col(ipHover ? 0x99F6E4 : kTextDim), F_REG, 0, 0, true);
+        drawText(g, sub, RectF(kLeftX + 18, kCardAY + 67, 348, 18), 11.0f, col(ipHover ? kPrimaryText : kTextDim), F_REG, 0, 0, true);
     } else {
         drawText(g, L"Sem rede local", RectF(kLeftX + 18, kCardAY + 32, 330, 30), 19.0f, col(kWarn), F_BOLD, 0, 0, true, L"Segoe UI Semibold");
         drawText(g, L"Conecte este PC a uma rede Wi-Fi ou cabo.", RectF(kLeftX + 18, kCardAY + 67, 348, 18), 11.0f, col(kTextDim), F_REG, 0, 0, true);
@@ -1117,7 +1117,7 @@ void LauncherWindow::paintHost(Graphics& g, float, float H) {
         std::wstring ip = addrs_.empty() ? L"este computador" : wide(addrs_[0].ip);
         detailText = L"Escuta em " + ip + L":" + std::to_wstring(cfg_.port) + L"  •  aguardando cliente…";
     } else {
-        dotColor = 0x38BDF8;
+        dotColor = kPrimary;
         std::wstring cname = server_.clientName();
         statusText = L"Cliente conectado: " + cname;
         int rtt = server_.latencyMs();
@@ -1137,7 +1137,7 @@ void LauncherWindow::paintHost(Graphics& g, float, float H) {
     drawText(g, detailText, RectF(kLeftX + 18, kCardBY + 66, kLeftW - 36, 18), 11.5f, dcol, F_REG, 0, 0, true);
     if (!thirdText.empty()) {
         drawText(g, thirdText, RectF(kLeftX + 18, kCardBY + 88, kLeftW - 36, 18), 11.5f,
-                 col(detailLevel == 4 ? 0x99F6E4 : kTextMute), detailLevel == 4 ? F_BOLD : F_REG, 0, 0, true);
+                 col(detailLevel == 4 ? kPrimaryText : kTextMute), detailLevel == 4 ? F_BOLD : F_REG, 0, 0, true);
     }
     if (!running) {
         drawPrimaryButton(g, kLeftX + 18, kCardBY + 124, 156, 36, L"Iniciar servidor", hover_ == H_HOST_START, true, 13.0f);
@@ -1148,7 +1148,7 @@ void LauncherWindow::paintHost(Graphics& g, float, float H) {
         drawButton(g, kLeftX + 184, kCardBY + 124, 150, 36, L"Encerrar sessão", hover_ == H_HOST_DISCONNECT, true, 1, 12.5f);
         drawButton(g, kLeftX + 344, kCardBY + 124, 124, 36, L"Enviar arquivo", hover_ == H_HOST_SEND_FILE, true, 0, 12.0f);
     } else if (running) {
-        drawText(g, L"A senha pode ser copiada acima e enviada ao usuário remoto.", RectF(kLeftX + 188, kCardBY + 126, 280, 32), 11.0f, col(0x6F819B), F_REG, 0, 1, true);
+        drawText(g, L"A senha pode ser copiada acima e enviada ao usuário remoto.", RectF(kLeftX + 188, kCardBY + 126, 280, 32), 11.0f, col(kTextMute), F_REG, 0, 1, true);
     }
 
     // ---------------- Card F: dica de licenças locais / sessão RDP ----------------
@@ -1161,7 +1161,7 @@ void LauncherWindow::paintHost(Graphics& g, float, float H) {
         };
         float ty = kCardFY + 38.0f;
         for (int i = 0; i < 3; ++i) {
-            fillCircle(g, kLeftX + 24.0f, ty + 9.0f, 2.6f, col(i == 2 && rdpWarning_ ? kWarn : kAccent));
+            fillCircle(g, kLeftX + 24.0f, ty + 9.0f, 2.6f, col(i == 2 && rdpWarning_ ? kWarn : kPrimary));
             int lines = drawWrapped(g, tips[i], kLeftX + 34.0f, ty, kLeftW - 52.0f, 16.5f, 11.3f,
                                     col(i == 2 && rdpWarning_ ? 0xFDE68A : 0xA9BBD3), 3);
             ty += float(lines) * 16.5f + 5.0f;
@@ -1195,21 +1195,21 @@ void LauncherWindow::paintHost(Graphics& g, float, float H) {
     for (auto& it : logs_) {
         if (shown >= 5) break;
         float ly = kCardDY + 39.0f + float(shown) * 24.0f;
-        drawText(g, it.time, RectF(kRightX + 18, ly, 52, 18), 10.0f, col(0x5F7390), F_REG, 0, 0, false);
+        drawText(g, it.time, RectF(kRightX + 18, ly, 52, 18), 10.0f, col(kTextMute), F_REG, 0, 0, false);
         Color tc = col(kTextDim);
-        if (it.level == 1) tc = col(0x86EFAC);
+        if (it.level == 1) tc = col(kAccentText);
         else if (it.level == 2) tc = col(0xFDE68A);
         else if (it.level == 3) tc = col(0xFCA5A5);
-        else if (it.level == 4) tc = col(0x99F6E4);
+        else if (it.level == 4) tc = col(kPrimaryText);
         drawText(g, it.text, RectF(kRightX + 72, ly, kRightW - 88, 18), 11.2f, tc, F_REG, 0, 0, true);
         ++shown;
     }
     if (logs_.empty()) drawText(g, L"Sem atividades ainda.", RectF(kRightX + 18, kCardDY + 44, kRightW - 36, 18), 11.2f, col(kTextMute));
 
     // Footer
-    drawText(g, L"Criptografia AES-256-GCM", RectF(kRightX, 620, 160, 24), 10.5f, col(0x7085A1), F_REG, 0, 1, true);
+    drawText(g, L"Criptografia AES-256-GCM", RectF(kRightX, 620, 160, 24), 10.5f, col(kTextMute), F_REG, 0, 1, true);
     if (isAdmin()) {
-        drawText(g, L"Administrador ✓", RectF(kRightX + kRightW - 130, 620, 130, 24), 10.5f, col(0x86EFAC), F_REG, 2, 1, false);
+        drawText(g, L"Administrador ✓", RectF(kRightX + kRightW - 130, 620, 130, 24), 10.5f, col(kAccentText), F_REG, 2, 1, false);
     } else {
         drawButton(g, kRightX + kRightW - 124, 616, 124, 30, L"Administrador", hover_ == H_HOST_ADMIN, true, 0, 11.0f);
     }
@@ -1235,7 +1235,7 @@ void LauncherWindow::paintClient(Graphics& g, float, float) {
     drawText(g, L"SENHA DE ACESSO", RectF(x + 28, y + 161, 200, 14), 9.5f, col(kTextMute), F_BOLD, 0, 0, false, L"Segoe UI Semibold");
     bool showHover = hover_ == H_CLIENT_SHOWPASS;
     drawText(g, showClientPassword_ ? L"Ocultar" : L"Mostrar", RectF(x + w - 28 - 84, y + 158, 84, 18), 11.0f,
-             col(showHover ? 0x99F6E4 : 0x7DD3FC), F_BOLD, 2, 0, false, L"Segoe UI Semibold");
+             col(showHover ? kText : kPrimaryText), F_BOLD, 2, 0, false, L"Segoe UI Semibold");
     bool passF = GetFocus() == edits_[EDIT_CLIENT_PASS - EDIT_HOST_PORT];
     drawFieldBg(g, x + 28, y + 178, 524, 42, passF, connecting_);
 
@@ -1243,7 +1243,7 @@ void LauncherWindow::paintClient(Graphics& g, float, float) {
     drawPrimaryButton(g, x + 28, y + 266, 524, 46, connecting_ ? L"Conectando…" : L"Conectar", hover_ == H_CLIENT_CONNECT, !connecting_, 14.0f);
 
     if (connecting_) {
-        drawText(g, L"Estabelecendo conexão segura com " + connectHostText_ + L"…", RectF(x + 28, y + 327, 524, 22), 12.0f, col(0x7DD3FC), F_REG, 0, 0, true);
+        drawText(g, L"Estabelecendo conexão segura com " + connectHostText_ + L"…", RectF(x + 28, y + 327, 524, 22), 12.0f, col(kPrimaryText), F_REG, 0, 0, true);
     } else if (!clientError_.empty()) {
         Font font(L"Segoe UI", 12.0f, F_REG, UnitPixel);
         std::wstring er = clientError_;
@@ -1252,7 +1252,7 @@ void LauncherWindow::paintClient(Graphics& g, float, float) {
         drawWrapped(g, er, x + 50.0f, y + 327.0f, 502.0f, 17.0f, 12.0f, col(0xFCA5A5), 2);
         (void)font;
     } else {
-        drawText(g, L"A senha é exibida na tela “Este computador” do PC remoto.", RectF(x + 28, y + 327, 524, 20), 11.5f, col(0x7085A1), F_REG, 0, 0, true);
+        drawText(g, L"A senha é exibida na tela “Este computador” do PC remoto.", RectF(x + 28, y + 327, 524, 20), 11.5f, col(kTextMute), F_REG, 0, 0, true);
     }
 
     // Tips card
@@ -1264,7 +1264,7 @@ void LauncherWindow::paintClient(Graphics& g, float, float) {
     };
     float ty = 506.0f + 38.0f;
     for (int i = 0; i < 3; ++i) {
-        fillCircle(g, x + 25.0f, ty + 9.0f, 2.6f, col(kAccent));
+        fillCircle(g, x + 25.0f, ty + 9.0f, 2.6f, col(kPrimary));
         int lines = drawWrapped(g, std::to_wstring(i + 1) + L". " + tips[i], x + 34.0f, ty, w - 54.0f, 17.0f, 11.3f, col(0xA9BBD3), 2);
         ty += float(lines) * 17.0f + (i < 2 ? 2.5f : 0.0f);
     }

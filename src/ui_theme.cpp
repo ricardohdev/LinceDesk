@@ -188,6 +188,30 @@ bool ensureFirewallRule(uint16_t port, FirewallScope scope, std::wstring& messag
     return false;
 }
 
+const wchar_t* monoFont() {
+    static const wchar_t* const name = [] {
+        for (const wchar_t* f : { L"JetBrains Mono", L"Cascadia Mono" })
+            if (FontFamily(f).IsAvailable()) return f;
+        return L"Consolas";
+    }();
+    return name;
+}
+
+void applyTitleBar(HWND hwnd) {
+    HMODULE dwm = LoadLibraryW(L"dwmapi.dll");
+    if (!dwm) return;
+    typedef HRESULT (WINAPI *DwmSetWindowAttributeFn)(HWND, DWORD, LPCVOID, DWORD);
+    auto fn = reinterpret_cast<DwmSetWindowAttributeFn>(reinterpret_cast<void*>(GetProcAddress(dwm, "DwmSetWindowAttribute")));
+    if (fn) {
+        const BOOL dark = TRUE;
+        const COLORREF caption = rgb(kBgDeep);
+        fn(hwnd, 20, &dark, sizeof(dark));
+        fn(hwnd, 19, &dark, sizeof(dark));       // same attribute before Windows 10 20H1
+        fn(hwnd, 35, &caption, sizeof(caption)); // DWMWA_CAPTION_COLOR
+    }
+    FreeLibrary(dwm);
+}
+
 void enableDpiAwareness() {
     HMODULE user32 = GetModuleHandleW(L"user32.dll");
     if (user32) {
