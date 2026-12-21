@@ -444,9 +444,23 @@ void ViewerWindow::paint(HDC hdc) {
 
     // Viewport background (repainted without flicker; chrome is blitted from cached bitmaps).
     RECT vr = viewRect_;
-    HBRUSH vb = CreateSolidBrush(RGB(4, 7, 13));
-    FillRect(hdc, &vr, vb);
-    DeleteObject(vb);
+    {
+        // Fill only the letterbox area: painting under the image first caused a dark flash (flicker) on every frame.
+        int saved = SaveDC(hdc);
+        if (frameW_ > 0 && frameH_ > 0 && imageRect_.right > imageRect_.left && imageRect_.bottom > imageRect_.top && session_) {
+            int iw = 0, ih = 0;
+            if (session_->frameSize(iw, ih) && iw > 0 && ih > 0) {
+                int il = int(imageRect_.left), it = int(imageRect_.top);
+                int ir = fitMode_ ? int(imageRect_.right) : il + iw;
+                int ib = fitMode_ ? int(imageRect_.bottom) : it + ih;
+                ExcludeClipRect(hdc, il, it, ir, ib);
+            }
+        }
+        HBRUSH vb = CreateSolidBrush(RGB(4, 7, 13));
+        FillRect(hdc, &vr, vb);
+        DeleteObject(vb);
+        RestoreDC(hdc, saved);
+    }
 
     double scaleMs = 0.0;
     bool hasFrame = false;

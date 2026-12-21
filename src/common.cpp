@@ -116,7 +116,7 @@ std::string generatePassword(int len) {
     while (got < size_t(len)) {
         size_t need = size_t(len) - got;
         if (need > sizeof(rnd)) need = sizeof(rnd);
-        if (!BCryptGenRandom(nullptr, rnd, ULONG(need), BCRYPT_USE_SYSTEM_PREFERRED_RNG)) {
+        if (BCryptGenRandom(nullptr, rnd, ULONG(need), BCRYPT_USE_SYSTEM_PREFERRED_RNG) != 0) {
             for (size_t i = 0; i < need; ++i) rnd[i] = uint8_t(rand());
         }
         for (size_t i = 0; i < need; ++i) out[got++] = alphabet[rnd[i] % alphaLen];
@@ -266,7 +266,7 @@ std::vector<NetAddress> getLocalIPv4Addresses() {
     std::vector<NetAddress> result;
     ULONG size = 16 * 1024;
     std::vector<uint8_t> buf(size);
-    ULONG flags = GAA_FLAG_SKIP_ANYCAST | GAA_FLAG_SKIP_MULTICAST | GAA_FLAG_SKIP_DNS_SERVER;
+    ULONG flags = GAA_FLAG_SKIP_ANYCAST | GAA_FLAG_SKIP_MULTICAST | GAA_FLAG_SKIP_DNS_SERVER | GAA_FLAG_INCLUDE_GATEWAYS;
     ULONG rc = GetAdaptersAddresses(AF_INET, flags, nullptr, reinterpret_cast<IP_ADAPTER_ADDRESSES*>(buf.data()), &size);
     if (rc == ERROR_BUFFER_OVERFLOW) {
         buf.resize(size);
@@ -367,5 +367,5 @@ bool restartAsAdmin() {
 }
 
 std::wstring exeVersionString() {
-    return L"1.0.0-beta2";
+    return L"1.0.0-beta3";
 }
