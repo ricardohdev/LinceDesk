@@ -49,6 +49,23 @@ int main() {
         check(p > 30.0, "conversao BGRA <-> NV12");
     }
 
+    // The SIMD path must match the scalar one byte for byte (strips this narrow only use the scalar path).
+    {
+        const int w = 336, h = 32;
+        std::vector<uint8_t> src(size_t(w) * h * 4), a(size_t(w) * h * 3 / 2), b(a.size()), ra(src.size()), rb(src.size());
+        uint32_t x = 1;
+        for (auto& v : src) { x = x * 1664525u + 1013904223u; v = uint8_t(x >> 24); if ((x >> 8) % 5 == 0) v = (x & 64) ? 255 : 0; }
+        h264::bgraToNv12(src.data(), w * 4, w, h, a.data(), w, a.data() + size_t(w) * h, w, w, h);
+        for (int c = 0; c < w; c += 6)
+            h264::bgraToNv12(src.data() + c * 4, w * 4, 6, h, b.data() + c, w, b.data() + size_t(w) * h + c, w, 6, h);
+        check(a == b, "BGRA -> NV12: SIMD igual ao escalar");
+        for (size_t i = 0; i < a.size(); ++i) a[i] = src[i]; // any YUV combination, including out-of-gamut
+        h264::nv12ToBgra(a.data(), w, a.data() + size_t(w) * h, w, w, h, ra.data(), w * 4);
+        for (int c = 0; c < w; c += 14)
+            h264::nv12ToBgra(a.data() + c, w, a.data() + size_t(w) * h + c, w, 14, h, rb.data() + c * 4, w * 4);
+        check(ra == rb, "NV12 -> BGRA: SIMD igual ao escalar");
+    }
+
     check(h264::decoderAvailable(), "decodificador H.264 disponivel");
 
     const int w = 1366, h = 768, fps = 30, frames = 30;

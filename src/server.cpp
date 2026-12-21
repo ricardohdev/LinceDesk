@@ -6,6 +6,8 @@
 #include "common.h"
 #include "h264.h"
 #include "scaler.h"
+#include "filelane.h"
+#include "workpool.h"
 #include <algorithm>
 #include <deque>
 #include <unordered_map>
@@ -20,7 +22,7 @@ constexpr DWORD kHandshakeTimeoutMs = 9000; // whole unauthenticated phase, not 
 constexpr int kMaxPreAuthPerIp = 8;
 constexpr int kMaxPreAuthTotal = 32;
 constexpr int kApprovalSeconds = 30;
-constexpr DWORD kSessionRecvTimeoutMs = 35000;
+constexpr DWORD kSessionRecvTimeoutMs = 12000; // clients answer a ping every 2 s; a dead session must free the slot soon
 constexpr DWORD kSessionSendTimeoutMs = 20000;
 
 std::wstring baseNameW(const std::wstring& path) {
@@ -89,6 +91,7 @@ public:
         channel_.setKeys(hk.encS2C, hk.nonceS2C, hk.encC2S, hk.nonceC2S);
         // The pre-session handshake channel consumed MSG_CLIENT_HELLO as c2s record #0.
         channel_.setRecvSeq(1);
+        window_.enable((clientCaps_ & proto::CAP_FILE_ACK) != 0);
     }
 
     ~Session() {
@@ -99,7 +102,9 @@ public:
     bool begin() {
         net::setTimeouts(sock_, kSessionRecvTimeoutMs, kSessionSendTimeoutMs);
         if (!sendSessionInfo()) return false;
+        fileLane_.start([this](uint16_t type, std::vector<uint8_t>& p) { handleFileMessage(type, p); });
         captureThread_ = std::thread([this] { captureLoop(); });
+        fileThread_ = std::thread([this] { fileSendLoop(); });
         return true;
     }
 
@@ -114,7 +119,10 @@ public:
         }
         alive_ = false;
         ::shutdown(sock_, SD_BOTH);
+        outCv_.notify_all();
         if (captureThread_.joinable()) captureThread_.join();
+        if (fileThread_.joinable()) fileThread_.join();
+        fileLane_.stop();
         releaseInputs();
         server_->onSessionEnded(this);
     }
@@ -204,7 +212,7 @@ private:
         }
         w.u16(uint16_t(targetIndex_.load()));
         w.u16(uint16_t(fps_));
-        uint32_t flags = proto::SF_FILES;
+        uint32_t flags = proto::SF_FILES | proto::SF_FILE_ACK;
         if (server_->clipboard_.load()) flags |= proto::SF_CLIPBOARD;
         if (clientCaps_ & proto::CAP_H264) flags |= proto::SF_H264;
         w.u32(flags);
@@ -323,24 +331,14 @@ private:
                 }
                 return true;
             }
-            case proto::MSG_FILE_OFFER: {
-                uint32_t id = 0; uint64_t size = 0; std::string nameUtf8;
-                if (!r.u32(id) || !r.u64(size) || !r.str(nameUtf8, 1024)) return false;
-                handleIncomingOffer(id, size, nameUtf8);
+            case proto::MSG_FILE_OFFER:
+            case proto::MSG_FILE_CHUNK:
+            case proto::MSG_FILE_END:
+                fileLane_.push(type, std::move(payload));
                 return true;
-            }
-            case proto::MSG_FILE_CHUNK: {
-                uint32_t id = 0, len = 0;
-                if (!r.u32(id) || !r.u32(len) || r.remaining() < len) return false;
-                handleIncomingChunk(id, payload.data() + (payload.size() - r.remaining()), len);
+            case proto::MSG_FILE_ACK:
+                window_.onAck();
                 return true;
-            }
-            case proto::MSG_FILE_END: {
-                uint32_t id = 0;
-                if (!r.u32(id)) return false;
-                handleIncomingEnd(id);
-                return true;
-            }
             case proto::MSG_FILE_ACCEPT: {
                 uint32_t id = 0; uint8_t status = 1;
                 if (!r.u32(id) || !r.u8(status)) return false;
@@ -348,6 +346,7 @@ private:
                 for (auto& job : outQueue_) {
                     if (job->id == id) { job->accept = (status == 0) ? 1 : 2; break; }
                 }
+                outCv_.notify_all();
                 return true;
             }
             case proto::MSG_PING:
@@ -384,6 +383,39 @@ private:
                 return false;
             default:
                 return true;
+        }
+    }
+
+    // Runs on the file thread; incoming_ is only touched there while the session is active.
+    void handleFileMessage(uint16_t type, std::vector<uint8_t>& payload) {
+        net::ByteReader r(payload);
+        uint32_t id = 0;
+        bool ok = r.u32(id);
+        if (type == proto::MSG_FILE_OFFER) {
+            uint64_t size = 0;
+            std::string nameUtf8;
+            ok = ok && r.u64(size) && r.str(nameUtf8, 1024);
+            if (ok) handleIncomingOffer(id, size, nameUtf8);
+        } else if (type == proto::MSG_FILE_CHUNK) {
+            uint32_t len = 0;
+            ok = ok && r.u32(len) && r.remaining() >= len;
+            if (ok) handleIncomingChunk(id, payload.data() + (payload.size() - r.remaining()), len);
+            if (clientCaps_ & proto::CAP_FILE_ACK) {
+                net::ByteWriter w;
+                w.u32(id);
+                channel_.sendMsg(proto::MSG_FILE_ACK, w.vec());
+            }
+        } else if (ok) {
+            handleIncomingEnd(id);
+        }
+        if (!ok) ::shutdown(sock_, SD_BOTH); // malformed message: ends the session
+    }
+
+    void fileSendLoop() {
+        while (alive_) {
+            if (pumpOutgoing()) continue;
+            std::unique_lock<std::mutex> lk(outMx_);
+            outCv_.wait_for(lk, std::chrono::milliseconds(200));
         }
     }
 
@@ -501,20 +533,15 @@ private:
         outQueue_.clear();
     }
 
-    bool hasPendingOutgoing() const {
-        std::lock_guard<std::mutex> lk(outMx_);
-        return !outQueue_.empty();
-    }
-
     void popFrontJob(const std::shared_ptr<OutJob>& job) {
         std::lock_guard<std::mutex> lk(outMx_);
         if (!outQueue_.empty() && outQueue_.front() == job) outQueue_.pop_front();
     }
 
-    // Sends queued outgoing files, up to byteBudget per call. Runs on the capture thread.
-    bool pumpOutgoing(size_t byteBudget) {
+    // Sends accepted files until the queue is empty or waits for the client. Runs on the file send thread.
+    bool pumpOutgoing() {
         bool activity = false;
-        while (byteBudget > 0 && alive_) {
+        while (alive_) {
             std::shared_ptr<OutJob> job;
             {
                 std::lock_guard<std::mutex> lk(outMx_);
@@ -548,8 +575,7 @@ private:
                     continue;
                 }
             }
-            DWORD want = DWORD(std::min<size_t>(byteBudget, proto::kFileChunk));
-            if (want == 0) want = proto::kFileChunk;
+            const DWORD want = DWORD(window_.chunkSize());
             chunkBuf_.resize(want);
             DWORD got = 0;
             BOOL readOk = ReadFile(job->file, chunkBuf_.data(), want, &got, nullptr);
@@ -582,13 +608,13 @@ private:
             net::ByteWriter w;
             w.reserve(8 + got);
             w.u32(job->id); w.u32(got); w.bytes(chunkBuf_.data(), got);
+            if (!window_.acquire(got, alive_)) return activity;
             if (!channel_.sendMsg(proto::MSG_FILE_CHUNK, w.vec())) {
                 alive_ = false;
                 ::shutdown(sock_, SD_BOTH);
                 return activity;
             }
             job->sent += got;
-            byteBudget -= got;
             activity = true;
             uint64_t now = net::nowMs();
             if (now - job->lastNotify >= 120) {
@@ -832,8 +858,6 @@ private:
         };
 
         while (alive_) {
-            bool fileActivity = pumpOutgoing(size_t(proto::kFileChunk) * 6);
-            bool queuePending = hasPendingOutgoing();
             uint64_t nowMsVal = net::nowMs();
             uint64_t nowUs = net::nowUs();
             if (nowMsVal - lastMonitorCheck >= 1000) {
@@ -984,10 +1008,7 @@ private:
                                 std::vector<uint8_t> raw, comp(lz4MaxCompressedSize(TS * TS * 4) + 64);
                                 for (int i = a; i < b; ++i) encodeTile(dirty[size_t(i)], cur, w, raw, comp, encoded[size_t(i)]);
                             };
-                            std::vector<std::thread> pool;
-                            for (int t = 1; t < T; ++t) pool.emplace_back(worker, t);
-                            worker(0);
-                            for (auto& th : pool) th.join();
+                            WorkPool::instance().run(T, worker);
                         }
 
                         net::ByteWriter fw;
@@ -1074,9 +1095,7 @@ private:
                 }
             }
 
-            if (fileActivity) {
-                Sleep(1);
-            } else if (queuePending || gated) {
+            if (gated) {
                 Sleep(2);
             } else {
                 int64_t waitUs = int64_t(nextFrameUs) - int64_t(net::nowUs());
@@ -1126,6 +1145,10 @@ private:
     uint64_t ackDelaySumUs_ = 0;
     uint32_t ackCount_ = 0;
     std::thread captureThread_;
+    std::thread fileThread_;
+    FileLane fileLane_;
+    FileWindow window_;
+    std::condition_variable outCv_;
     mutable std::mutex reasonMx_;
     std::wstring stopReason_;
 

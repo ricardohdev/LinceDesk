@@ -371,5 +371,5 @@ bool restartAsAdmin() {
 }
 
 std::wstring exeVersionString() {
-    return L"1.0.0-beta6";
+    return L"1.0.0-beta7";
 }

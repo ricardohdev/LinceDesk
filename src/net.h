@@ -120,7 +120,7 @@ public:
     EncryptedChannel(const EncryptedChannel&) = delete;
     EncryptedChannel& operator=(const EncryptedChannel&) = delete;
 
-    void attach(SOCKET s);
+    void attach(SOCKET s); // INVALID_SOCKET detaches: later sends fail instead of reaching a reused handle
     // Separate AES-256 keys and nonce prefixes for each direction.
     bool setKeys(const uint8_t sendKey[32], const uint8_t sendNonce[4],
                  const uint8_t recvKey[32], const uint8_t recvNonce[4]);

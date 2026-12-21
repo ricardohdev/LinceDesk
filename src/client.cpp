@@ -70,11 +70,14 @@ bool ClientSession::parseSessionInfo(const std::vector<uint8_t>& payload, Client
 bool ClientSession::connectTo(const std::string& host, uint16_t port, const std::string& password,
                               ClientSessionInfo& infoOut, std::wstring& err, int timeoutMs) {
     if (sock_ != INVALID_SOCKET) { err = L"Sessão já conectada."; return false; }
+    host_ = host; port_ = port; password_ = password;
+    fatal_ = false;
     auto fail = [&](const std::wstring& msg) -> bool {
         err = msg;
         if (sock_ != INVALID_SOCKET) net::closeSocket(sock_);
         return false;
     };
+    auto refuse = [&](const std::wstring& msg) -> bool { fatal_ = true; return fail(msg); };
     SOCKET s = net::tcpConnect(host, port, timeoutMs, err);
     if (s == INVALID_SOCKET) return false;
     sock_ = s;
@@ -96,7 +99,7 @@ bool ClientSession::connectTo(const std::string& host, uint16_t port, const std:
     uint32_t magic = uint32_t(sheader[0]) | (uint32_t(sheader[1]) << 8) | (uint32_t(sheader[2]) << 16) | (uint32_t(sheader[3]) << 24);
     uint16_t version = uint16_t(sheader[4]) | (uint16_t(sheader[5]) << 8);
     uint16_t status = uint16_t(sheader[6]) | (uint16_t(sheader[7]) << 8);
-    if (magic != proto::kMagic || version != proto::kVersion) return fail(L"O computador remoto usa uma versão incompatível do LinceDesk.");
+    if (magic != proto::kMagic || version != proto::kVersion) return refuse(L"O computador remoto usa uma versão incompatível do LinceDesk.");
     if (status == proto::HS_BUSY) return fail(L"O computador remoto já está em uma sessão ativa. Tente novamente em instantes.");
     if (status == proto::HS_LOCKED) return fail(L"Muitas tentativas de senha. Aguarde 30 segundos e tente novamente.");
     if (status != proto::HS_OK) return fail(L"O servidor recusou a conexão (código " + std::to_wstring(status) + L").");
@@ -107,8 +110,8 @@ bool ClientSession::connectTo(const std::string& host, uint16_t port, const std:
     if (!net::sendAll(sock_, hk.clientProof, 32)) return fail(L"Falha de rede ao enviar a autenticação.");
     uint8_t authReply[proto::kAuthReplySize];
     if (!net::recvAll(sock_, authReply, sizeof(authReply))) return fail(L"O servidor encerrou a conexão durante a autenticação.");
-    if (authReply[0] != 1) return fail(L"Senha incorreta. Confira a senha exibida no computador remoto.");
-    if (!crypto::constantTimeEqual(authReply + 1, hk.serverProof, 32)) return fail(L"Falha na autenticação mútua do servidor.");
+    if (authReply[0] != 1) return refuse(L"Senha incorreta. Confira a senha exibida no computador remoto.");
+    if (!crypto::constantTimeEqual(authReply + 1, hk.serverProof, 32)) return refuse(L"Falha na autenticação mútua do servidor.");
 
     channel_.attach(sock_);
     if (!channel_.setKeys(hk.encC2S, hk.nonceC2S, hk.encS2C, hk.nonceS2C)) return fail(L"Falha ao inicializar a criptografia AES-256-GCM.");
@@ -117,7 +120,7 @@ bool ClientSession::connectTo(const std::string& host, uint16_t port, const std:
         net::ByteWriter w;
         w.str(getComputerNameUtf8());
         w.u32(proto::kVersion);
-        w.u32((h264::decoderAvailable() ? uint32_t(proto::CAP_H264) : 0u) | uint32_t(proto::CAP_CURSOR));
+        w.u32((h264::decoderAvailable() ? uint32_t(proto::CAP_H264) : 0u) | uint32_t(proto::CAP_CURSOR) | uint32_t(proto::CAP_FILE_ACK));
         if (!channel_.sendMsg(proto::MSG_CLIENT_HELLO, w.vec())) return fail(L"Falha ao enviar o hello.");
     }
 
@@ -129,7 +132,7 @@ bool ClientSession::connectTo(const std::string& host, uint16_t port, const std:
         if (type == proto::MSG_SESSION_INFO) break;
         if (type == proto::MSG_DISCONNECT) {
             std::wstring why = wide(std::string(reinterpret_cast<const char*>(payload.data()), payload.size()));
-            return fail(why.empty() ? L"Conexão recusada pelo computador remoto." : why);
+            return refuse(why.empty() ? L"Conexão recusada pelo computador remoto." : why);
         }
         if (type == proto::MSG_PING) { channel_.sendMsg(proto::MSG_PONG, payload); tries--; continue; }
     }
@@ -148,13 +151,15 @@ bool ClientSession::connectTo(const std::string& host, uint16_t port, const std:
 
 void ClientSession::start(ClientCallbacks callbacks) {
     cb_ = std::move(callbacks);
-    net::setTimeouts(sock_, 35000, 20000);
+    net::setTimeouts(sock_, 12000, 20000); // the host sends a ping every 2 s
     net::setNoDelay(sock_, true);
     statWindowMs_ = net::nowMs();
     statFrames_ = 0;
     statBytes_ = 0;
     fps_ = 0; mbps_ = 0; latencyMs_ = -1;
     lastPingMs_ = 0;
+    window_.enable((info_.flags & proto::SF_FILE_ACK) != 0);
+    fileLane_.start([this](uint16_t type, std::vector<uint8_t>& p) { handleFileMessage(type, p); });
     rxThread_ = std::thread([this] { rxLoop(); });
     sendThread_ = std::thread([this] { senderLoop(); });
 }
@@ -167,6 +172,8 @@ void ClientSession::close() {
     outCv_.notify_all();
     if (rxThread_.joinable() && rxThread_.get_id() != std::this_thread::get_id()) rxThread_.join();
     if (sendThread_.joinable() && sendThread_.get_id() != std::this_thread::get_id()) sendThread_.join();
+    fileLane_.stop();
+    channel_.attach(INVALID_SOCKET);
     if (sock_ != INVALID_SOCKET) net::closeSocket(sock_);
     cleanupIncoming();
     {
@@ -178,6 +185,7 @@ void ClientSession::close() {
 void ClientSession::finishFromRx(const std::wstring& reason, bool callClosed) {
     alive_ = false;
     if (sock_ != INVALID_SOCKET) ::shutdown(sock_, SD_BOTH);
+    fileLane_.stop();
     cleanupIncoming();
     senderStop_ = true;
     outCv_.notify_all();
@@ -272,73 +280,14 @@ void ClientSession::handleMessage(uint16_t type, std::vector<uint8_t>& payload, 
             if (cb_.onClipboard) cb_.onClipboard(text);
             return;
         }
-        case proto::MSG_FILE_OFFER: {
-            uint32_t id = 0; uint64_t size = 0; std::string nameUtf8;
-            if (!r.u32(id) || !r.u64(size) || !r.str(nameUtf8, 1024)) { keepGoing = false; closeReason_ = L"Pacote de arquivo inválido."; return; }
-            uint8_t status = 1;
-            std::wstring name = sanitizeFileName(wide(nameUtf8));
-            if (incoming_.count(id) == 0 && size <= (1ull << 42)) {
-                std::wstring dir = getReceivedDir();
-                std::wstring finalPath = makeUniquePathClient(dir, name);
-                std::wstring partPath = finalPath + L".part";
-                HANDLE h = CreateFileW(partPath.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
-                if (h != INVALID_HANDLE_VALUE) {
-                    Incoming in;
-                    in.id = id; in.name = name; in.finalPath = finalPath; in.partPath = partPath;
-                    in.size = size; in.received = 0; in.file = h; in.error = false; in.lastNotify = 0;
-                    incoming_[id] = in;
-                    status = 0;
-                    ClientTransferEvent ev;
-                    ev.outgoing = false; ev.name = name; ev.total = size; ev.cur = 0;
-                    ev.text = L"Recebendo " + name;
-                    sendTransferEvent(ev);
-                }
-            }
-            net::ByteWriter w; w.u32(id); w.u8(status);
-            channel_.sendMsg(proto::MSG_FILE_ACCEPT, w.vec());
+        case proto::MSG_FILE_OFFER:
+        case proto::MSG_FILE_CHUNK:
+        case proto::MSG_FILE_END:
+            fileLane_.push(type, std::move(payload));
             return;
-        }
-        case proto::MSG_FILE_CHUNK: {
-            uint32_t id = 0, len = 0;
-            if (!r.u32(id) || !r.u32(len) || r.remaining() < len) { keepGoing = false; closeReason_ = L"Pacote de arquivo inválido."; return; }
-            auto it = incoming_.find(id);
-            if (it == incoming_.end()) return;
-            Incoming& in = it->second;
-            if (in.error) return;
-            if (in.received + len > in.size) { in.error = true; return; }
-            const uint8_t* data = payload.data() + (payload.size() - r.remaining());
-            DWORD written = 0;
-            if (len > 0 && (!WriteFile(in.file, data, len, &written, nullptr) || written != len)) { in.error = true; return; }
-            in.received += len;
-            uint64_t now = net::nowMs();
-            if (now - in.lastNotify >= 120) {
-                in.lastNotify = now;
-                ClientTransferEvent ev;
-                ev.outgoing = false; ev.name = in.name; ev.total = in.size; ev.cur = in.received;
-                ev.text = L"Recebendo " + in.name;
-                sendTransferEvent(ev);
-            }
+        case proto::MSG_FILE_ACK:
+            window_.onAck();
             return;
-        }
-        case proto::MSG_FILE_END: {
-            uint32_t id = 0;
-            if (!r.u32(id)) { keepGoing = false; closeReason_ = L"Pacote de arquivo inválido."; return; }
-            auto it = incoming_.find(id);
-            if (it == incoming_.end()) return;
-            Incoming in = it->second;
-            incoming_.erase(it);
-            if (in.file != INVALID_HANDLE_VALUE) CloseHandle(in.file);
-            bool ok = !in.error && in.received == in.size;
-            if (ok) ok = MoveFileExW(in.partPath.c_str(), in.finalPath.c_str(), 0) != FALSE;
-            if (!ok) DeleteFileW(in.partPath.c_str());
-            ClientTransferEvent ev;
-            ev.outgoing = false; ev.name = in.name; ev.done = true; ev.failed = !ok;
-            ev.total = in.size; ev.cur = ok ? in.size : in.received;
-            if (ok) ev.text = L"Arquivo recebido: " + in.name + L" — salvo em " + in.finalPath;
-            else ev.text = L"Falha ao receber o arquivo " + in.name + L".";
-            sendTransferEvent(ev);
-            return;
-        }
         case proto::MSG_FILE_ACCEPT: {
             uint32_t id = 0; uint8_t status = 1;
             if (!r.u32(id) || !r.u8(status)) { keepGoing = false; closeReason_ = L"Pacote de arquivo inválido."; return; }
@@ -391,12 +340,101 @@ void ClientSession::handleMessage(uint16_t type, std::vector<uint8_t>& payload, 
         case proto::MSG_DISCONNECT: {
             std::string txt(reinterpret_cast<const char*>(payload.data()), payload.size());
             std::wstring reason = wide(txt);
+            peerClosed_ = true;
             closeReason_ = reason.empty() ? L"Conexão encerrada pelo computador remoto." : reason;
             keepGoing = false;
             return;
         }
         default:
             return;
+    }
+}
+
+// Runs on the file thread; incoming_ is only touched there while the session is active.
+void ClientSession::handleFileMessage(uint16_t type, std::vector<uint8_t>& payload) {
+    if (type == proto::MSG_FILE_CHUNK && (info_.flags & proto::SF_FILE_ACK)) {
+        struct Ack {
+            net::EncryptedChannel& ch;
+            uint32_t id = 0;
+            ~Ack() { net::ByteWriter w; w.u32(id); ch.sendMsg(proto::MSG_FILE_ACK, w.vec()); }
+        } ack{ channel_ };
+        net::ByteReader(payload).u32(ack.id);
+        writeFileMessage(type, payload);
+    } else {
+        writeFileMessage(type, payload);
+    }
+}
+
+void ClientSession::writeFileMessage(uint16_t type, std::vector<uint8_t>& payload) {
+    net::ByteReader r(payload);
+    switch (type) {
+        case proto::MSG_FILE_OFFER: {
+            uint32_t id = 0; uint64_t size = 0; std::string nameUtf8;
+            if (!r.u32(id) || !r.u64(size) || !r.str(nameUtf8, 1024)) { ::shutdown(sock_, SD_BOTH); return; }
+            uint8_t status = 1;
+            std::wstring name = sanitizeFileName(wide(nameUtf8));
+            if (incoming_.count(id) == 0 && size <= (1ull << 42)) {
+                std::wstring dir = getReceivedDir();
+                std::wstring finalPath = makeUniquePathClient(dir, name);
+                std::wstring partPath = finalPath + L".part";
+                HANDLE h = CreateFileW(partPath.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+                if (h != INVALID_HANDLE_VALUE) {
+                    Incoming in;
+                    in.id = id; in.name = name; in.finalPath = finalPath; in.partPath = partPath;
+                    in.size = size; in.received = 0; in.file = h; in.error = false; in.lastNotify = 0;
+                    incoming_[id] = in;
+                    status = 0;
+                    ClientTransferEvent ev;
+                    ev.outgoing = false; ev.name = name; ev.total = size; ev.cur = 0;
+                    ev.text = L"Recebendo " + name;
+                    sendTransferEvent(ev);
+                }
+            }
+            net::ByteWriter w; w.u32(id); w.u8(status);
+            channel_.sendMsg(proto::MSG_FILE_ACCEPT, w.vec());
+            return;
+        }
+        case proto::MSG_FILE_CHUNK: {
+            uint32_t id = 0, len = 0;
+            if (!r.u32(id) || !r.u32(len) || r.remaining() < len) { ::shutdown(sock_, SD_BOTH); return; }
+            auto it = incoming_.find(id);
+            if (it == incoming_.end()) return;
+            Incoming& in = it->second;
+            if (in.error) return;
+            if (in.received + len > in.size) { in.error = true; return; }
+            const uint8_t* data = payload.data() + (payload.size() - r.remaining());
+            DWORD written = 0;
+            if (len > 0 && (!WriteFile(in.file, data, len, &written, nullptr) || written != len)) { in.error = true; return; }
+            in.received += len;
+            uint64_t now = net::nowMs();
+            if (now - in.lastNotify >= 120) {
+                in.lastNotify = now;
+                ClientTransferEvent ev;
+                ev.outgoing = false; ev.name = in.name; ev.total = in.size; ev.cur = in.received;
+                ev.text = L"Recebendo " + in.name;
+                sendTransferEvent(ev);
+            }
+            return;
+        }
+        case proto::MSG_FILE_END: {
+            uint32_t id = 0;
+            if (!r.u32(id)) { ::shutdown(sock_, SD_BOTH); return; }
+            auto it = incoming_.find(id);
+            if (it == incoming_.end()) return;
+            Incoming in = it->second;
+            incoming_.erase(it);
+            if (in.file != INVALID_HANDLE_VALUE) CloseHandle(in.file);
+            bool ok = !in.error && in.received == in.size;
+            if (ok) ok = MoveFileExW(in.partPath.c_str(), in.finalPath.c_str(), 0) != FALSE;
+            if (!ok) DeleteFileW(in.partPath.c_str());
+            ClientTransferEvent ev;
+            ev.outgoing = false; ev.name = in.name; ev.done = true; ev.failed = !ok;
+            ev.total = in.size; ev.cur = ok ? in.size : in.received;
+            if (ok) ev.text = L"Arquivo recebido: " + in.name + L" — salvo em " + in.finalPath;
+            else ev.text = L"Falha ao receber o arquivo " + in.name + L".";
+            sendTransferEvent(ev);
+            return;
+        }
     }
 }
 
@@ -448,13 +486,27 @@ bool ClientSession::applyFrame(std::vector<uint8_t>& payload) {
         }
     }
     if (r.remaining() != 0) return false;
-    publishFrame(target);
+    auto snap = freeFrame(rxFrame_->size());
+    memcpy(snap->data(), rxFrame_->data(), rxFrame_->size());
+    publishFrame(std::move(snap), target);
     return true;
 }
 
-void ClientSession::publishFrame(int target) {
-    // Publish an immutable snapshot. The UI copies the shared_ptr under a very short lock and never blocks the receiver.
-    auto snap = std::make_shared<std::vector<uint8_t>>(*rxFrame_);
+// A buffer nobody else is reading: at 1080p this avoids allocating and clearing 8 MB per frame.
+std::shared_ptr<std::vector<uint8_t>> ClientSession::freeFrame(size_t bytes) {
+    for (auto& f : framePool_) {
+        if (f.use_count() != 1) continue; // still published or being painted
+        std::atomic_thread_fence(std::memory_order_acquire);
+        if (f->size() != bytes) f->assign(bytes, 0);
+        return f;
+    }
+    auto f = std::make_shared<std::vector<uint8_t>>(bytes, 0);
+    if (framePool_.size() < 4) framePool_.push_back(f);
+    return f;
+}
+
+void ClientSession::publishFrame(std::shared_ptr<std::vector<uint8_t>> snap, int target) {
+    // The UI copies the shared_ptr under a very short lock and never blocks the receiver.
     {
         std::lock_guard<std::mutex> lk(frameMx_);
         presentFrame_ = std::move(snap);
@@ -503,13 +555,12 @@ bool ClientSession::applyH264(std::vector<uint8_t>& payload) {
         requestKeyframe(); // P-frames are useless until the decoder has seen an IDR
         return true;
     }
-    if (!rxFrame_ || rxW_ != int(w) || rxH_ != int(h)) {
-        rxFrame_ = std::make_shared<std::vector<uint8_t>>(size_t(w) * h * 4, 0);
-        rxW_ = int(w);
-        rxH_ = int(h);
-    }
+    rxFrame_.reset(); // tiles restart from a full frame if the host ever leaves H.264
+    rxW_ = int(w);
+    rxH_ = int(h);
+    auto frame = freeFrame(size_t(w) * h * 4);
     bool got = false;
-    if (!decoder_->decode(au, len, int(w), int(h), rxFrame_->data(), got)) {
+    if (!decoder_->decode(au, len, int(w), int(h), frame->data(), got)) {
         // Recover instead of dropping the session: restart the decoder and ask for a fresh keyframe.
         decoder_->shutdown();
         decoderNeedsKey_ = true;
@@ -520,7 +571,7 @@ bool ClientSession::applyH264(std::vector<uint8_t>& payload) {
         decoderNeedsKey_ = false;
         keyRequested_ = false;
     }
-    if (got) publishFrame(target);
+    if (got) publishFrame(std::move(frame), target);
     return true;
 }
 
@@ -646,17 +697,18 @@ void ClientSession::senderLoop() {
             continue;
         }
         std::vector<uint8_t> buf(proto::kFileChunk);
+        // A dropped connection must also wake the window wait, so it watches alive_.
         uint64_t sent = 0;
         bool failed = false;
         uint64_t lastNotify = 0;
         while (alive_.load() && !senderStop_.load()) {
             DWORD got = 0;
-            if (!ReadFile(h, buf.data(), DWORD(buf.size()), &got, nullptr)) { failed = true; break; }
+            if (!ReadFile(h, buf.data(), DWORD(window_.chunkSize()), &got, nullptr)) { failed = true; break; }
             if (got == 0) break;
             net::ByteWriter w;
             w.reserve(8 + got);
             w.u32(job->id); w.u32(got); w.bytes(buf.data(), got);
-            if (!channel_.sendMsg(proto::MSG_FILE_CHUNK, w.vec())) { failed = true; break; }
+            if (!window_.acquire(got, alive_) || !channel_.sendMsg(proto::MSG_FILE_CHUNK, w.vec())) { failed = true; break; }
             sent += got;
             uint64_t now = net::nowMs();
             if (now - lastNotify >= 120) {

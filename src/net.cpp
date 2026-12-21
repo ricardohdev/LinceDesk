@@ -259,7 +259,10 @@ void EncryptedChannel::releaseKeys() {
     if (hAlgRecv_) { BCryptCloseAlgorithmProvider(reinterpret_cast<BCRYPT_ALG_HANDLE>(hAlgRecv_), 0); hAlgRecv_ = nullptr; }
 }
 
-void EncryptedChannel::attach(SOCKET s) { s_ = s; }
+void EncryptedChannel::attach(SOCKET s) {
+    std::lock_guard<std::mutex> lock(sendMutex_);
+    s_ = s;
+}
 
 bool EncryptedChannel::setKeys(const uint8_t sendKey[32], const uint8_t sendNonce[4],
                                const uint8_t recvKey[32], const uint8_t recvNonce[4]) {
@@ -275,9 +278,9 @@ bool EncryptedChannel::setKeys(const uint8_t sendKey[32], const uint8_t sendNonc
 }
 
 bool EncryptedChannel::sendMsg(uint16_t type, const uint8_t* payload, uint32_t len) {
-    if (!keysSet_ || s_ == INVALID_SOCKET) return false;
     if (len > proto::kMaxRecord) return false;
     std::lock_guard<std::mutex> lock(sendMutex_);
+    if (!keysSet_ || s_ == INVALID_SOCKET) return false;
     const uint64_t seq = sendSeq_;
     std::vector<uint8_t> out(size_t(8) + len + 16);
     out[0] = uint8_t(len); out[1] = uint8_t(len >> 8); out[2] = uint8_t(len >> 16); out[3] = uint8_t(len >> 24);

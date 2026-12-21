@@ -9,6 +9,7 @@
 #include <cstdlib>
 #include <cstdarg>
 #include <cwchar>
+#include <thread>
 
 using namespace Gdiplus;
 
@@ -54,6 +55,12 @@ static std::wstring fmt(const wchar_t* f, ...) {
     buf[511] = 0;
     return buf;
 }
+
+struct ViewerWindow::ReconnectResult {
+    std::shared_ptr<ClientSession> session; // null: gave up
+    ClientSessionInfo info;
+    std::wstring error;
+};
 
 ViewerWindow::ViewerWindow(HINSTANCE hInst, HWND owner, std::shared_ptr<ClientSession> session,
                            ClientSessionInfo info, const std::wstring& address,
@@ -117,6 +124,19 @@ bool ViewerWindow::create() {
                             X, Y, W, H, owner_, nullptr, hInst_, this);
     if (!hwnd_) return false;
 
+    startSession();
+    showToast(L"Conectado. Clique na imagem para controlar o computador remoto.", 1, 5000);
+    hintUntil_ = net::nowMs() + 12000;
+    ShowWindow(hwnd_, SW_SHOW);
+    setDarkTitleBar();
+    UpdateWindow(hwnd_);
+    SetForegroundWindow(hwnd_);
+    SetFocus(hwnd_);
+    installHook();
+    return true;
+}
+
+void ViewerWindow::startSession() {
     ClientCallbacks cbs;
     cbs.onFrame = [this] {
         if (!framePosted_.exchange(true)) {
@@ -142,15 +162,6 @@ bool ViewerWindow::create() {
         if (hwnd_) PostMessageW(hwnd_, kMsgClientCursor, 0, reinterpret_cast<LPARAM>(new ClientCursor(c)));
     };
     session_->start(std::move(cbs));
-    showToast(L"Conectado. Clique na imagem para controlar o computador remoto.", 1, 5000);
-    hintUntil_ = net::nowMs() + 12000;
-    ShowWindow(hwnd_, SW_SHOW);
-    setDarkTitleBar();
-    UpdateWindow(hwnd_);
-    SetForegroundWindow(hwnd_);
-    SetFocus(hwnd_);
-    installHook();
-    return true;
 }
 
 LRESULT CALLBACK ViewerWindow::wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
@@ -189,20 +200,26 @@ void ViewerWindow::showToast(const std::wstring& text, int kind, uint64_t durati
     else if (statusRect_.right > statusRect_.left) InvalidateRect(hwnd_, &statusRect_, FALSE);
 }
 
-RECT ViewerWindow::fullscreenToastRect(HDC hdc) const {
+std::wstring ViewerWindow::overlayText() const {
+    if (reconnecting_) return L"Conexão perdida — reconectando…";
+    return fullscreen_ && net::nowMs() < toastUntil_ ? toastText_ : L"";
+}
+
+RECT ViewerWindow::overlayRect(HDC hdc) const {
     RECT r{};
-    if (!fullscreen_ || toastText_.empty() || net::nowMs() >= toastUntil_) return r;
+    const std::wstring text = overlayText();
+    if (text.empty()) return r;
     Graphics g(hdc);
     const int W = int(viewRect_.right - viewRect_.left);
-    const int w = std::min(W, int(theme::measureTextWidth(g, toastText_, S(14), theme::F_REG)) + int(S(40)));
+    const int w = std::min(W, int(theme::measureTextWidth(g, text, S(14), theme::F_REG)) + int(S(40)));
     r.left = (W - w) / 2;
     r.right = r.left + w;
-    r.top = int(S(16));
+    r.top = viewRect_.top + int(S(16));
     r.bottom = r.top + int(S(36));
     return r;
 }
 
-void ViewerWindow::paintFullscreenToast(HDC hdc, const RECT& r) {
+void ViewerWindow::paintOverlay(HDC hdc, const RECT& r) {
     const int w = int(r.right - r.left), h = int(r.bottom - r.top);
     if (w <= 0 || h <= 0) return;
     HDC mem = CreateCompatibleDC(hdc);
@@ -213,8 +230,8 @@ void ViewerWindow::paintFullscreenToast(HDC hdc, const RECT& r) {
         g.SetTextRenderingHint(TextRenderingHintAntiAliasGridFit);
         SolidBrush bg(theme::col(0x0D1728));
         g.FillRectangle(&bg, 0, 0, w, h);
-        theme::drawText(g, toastText_, RectF(S(8), 0, float(w) - S(16), float(h)), S(14),
-                        theme::col(toastKind_ == 1 ? 0xD7E2F2 : (toastKind_ == 2 ? 0xFDE68A : 0xFCA5A5)), theme::F_REG, 1, 1, true);
+        theme::drawText(g, overlayText(), RectF(S(8), 0, float(w) - S(16), float(h)), S(14),
+                        theme::col(!reconnecting_ && toastKind_ == 1 ? 0xD7E2F2 : (reconnecting_ || toastKind_ == 2 ? 0xFDE68A : 0xFCA5A5)), theme::F_REG, 1, 1, true);
         g.Flush();
     }
     BitBlt(hdc, r.left, r.top, w, h, mem, 0, 0, SRCCOPY);
@@ -451,10 +468,12 @@ void ViewerWindow::paintStatus(Graphics& g, int W, int H) {
     float cy = float(top) + float(sh) / 2.0f;
     float textTop = cy - S(9);
     float x = S(16);
-    theme::fillCircle(g, x + S(4), cy, S(3.2f), theme::col(theme::kSuccess));
+    const wchar_t* state = reconnecting_ ? L"Reconectando" : L"Conectado";
+    const uint32_t stateCol = reconnecting_ ? 0xFDE68A : 0x86EFAC;
+    theme::fillCircle(g, x + S(4), cy, S(3.2f), theme::col(reconnecting_ ? stateCol : theme::kSuccess));
     x += S(14);
-    theme::drawText(g, L"Conectado", RectF(x, textTop, S(80), S(18)), fh, theme::col(0x86EFAC), theme::F_BOLD, 0, 0, false, L"Segoe UI Semibold");
-    x += theme::measureTextWidth(g, L"Conectado", fh, theme::F_BOLD, L"Segoe UI Semibold") + S(10);
+    theme::drawText(g, state, RectF(x, textTop, S(100), S(18)), fh, theme::col(stateCol), theme::F_BOLD, 0, 0, false, L"Segoe UI Semibold");
+    x += theme::measureTextWidth(g, state, fh, theme::F_BOLD, L"Segoe UI Semibold") + S(10);
     std::wstring stats = fmt(L"%.0f fps  •  %.2f MB/s  •  %d×%d", renderedFps_, session_ ? session_->mbps() : 0.0, frameW_, frameH_);
     theme::drawText(g, stats, RectF(x, textTop, S(260), S(18)), fh, theme::col(theme::kTextDim), theme::F_REG, 0, 0, false);
     float statsW = theme::measureTextWidth(g, stats, fh, theme::F_REG) + S(28);
@@ -487,7 +506,7 @@ void ViewerWindow::paint(HDC hdc) {
     if (W <= 0 || H <= 0) return;
     const uint64_t paintT0 = net::nowUs();
 
-    const RECT toast = fullscreenToastRect(hdc);
+    const RECT toast = overlayRect(hdc);
     const int clipState = SaveDC(hdc);
     if (toast.right > toast.left) ExcludeClipRect(hdc, toast.left, toast.top, toast.right, toast.bottom);
 
@@ -537,7 +556,7 @@ void ViewerWindow::paint(HDC hdc) {
     }
 
     RestoreDC(hdc, clipState);
-    if (toast.right > toast.left) paintFullscreenToast(hdc, toast);
+    if (toast.right > toast.left) paintOverlay(hdc, toast);
 
     if (!fullscreen_) {
         ensureChrome(hdc, W, H);
@@ -833,6 +852,7 @@ bool ViewerWindow::hitButton(int x, int y) const {
 
 void ViewerWindow::closeSession() {
     closing_ = true;
+    if (reconnectCancel_) *reconnectCancel_ = true;
     uninstallHook();
     if (localDownMask_ && session_ && session_->isAlive()) {
         // The session is about to be closed, SendInput cleanup happens on the host when the connection drops.
@@ -852,12 +872,79 @@ void ViewerWindow::disconnectFlow() {
 }
 
 void ViewerWindow::handleRemoteClosed(const std::wstring& reason) {
-    if (closing_) return;
+    if (closing_ || reconnecting_) return;
+    if (session_ && session_->connectionLost()) {
+        if (logFn_) logFn_(L"Conexão com " + (info_.hostName.empty() ? address_ : info_.hostName) + L" perdida; tentando reconectar.");
+        startReconnect();
+        return;
+    }
     closeSession();
     std::wstring msg = L"A conexão com o computador remoto foi encerrada.\n\n" + reason;
     if (logFn_) logFn_(L"Conexão com " + (info_.hostName.empty() ? address_ : info_.hostName) + L" encerrada: " + reason);
     MessageBoxW(hwnd_, msg.c_str(), L"LinceDesk", MB_OK | MB_ICONINFORMATION | MB_SETFOREGROUND);
     if (hwnd_) DestroyWindow(hwnd_);
+}
+
+// Keeps the window (with the last image) and tries again in the background for up to two minutes.
+void ViewerWindow::startReconnect() {
+    uninstallHook();
+    localDownMask_ = 0;
+    dragging_ = false;
+    if (GetCapture() == hwnd_) ReleaseCapture();
+    transferText_.clear();
+    session_->close();
+    reconnecting_ = true;
+    toolbarDirty_ = statusDirty_ = true;
+    InvalidateRect(hwnd_, nullptr, FALSE);
+
+    auto cancel = std::make_shared<std::atomic<bool>>(false);
+    reconnectCancel_ = cancel;
+    // Detached: closing the window must not wait for a connection attempt. It only uses its own copies.
+    std::thread([h = hwnd_, cancel, host = session_->host(), port = session_->port(), pass = session_->password()] {
+        const uint64_t giveUp = net::nowMs() + 120000;
+        auto res = std::make_unique<ReconnectResult>();
+        for (int attempt = 0; !*cancel; ++attempt) {
+            auto s = std::make_shared<ClientSession>();
+            if (s->connectTo(host, port, pass, res->info, res->error, 4000)) {
+                res->session = s;
+                break;
+            }
+            if (!s->canRetry() || net::nowMs() >= giveUp) break;
+            for (int waited = 0; waited < std::min(5000, 500 << std::min(attempt, 4)) && !*cancel; waited += 100) Sleep(100);
+        }
+        if (!*cancel && PostMessageW(h, kMsgClientReconnect, 0, reinterpret_cast<LPARAM>(res.get()))) res.release();
+        else if (res->session) res->session->close();
+    }).detach();
+}
+
+void ViewerWindow::finishReconnect(ReconnectResult& r) {
+    if (closing_) {
+        if (r.session) r.session->close();
+        return;
+    }
+    reconnecting_ = false;
+    reconnectCancel_.reset();
+    if (!r.session) {
+        closeSession();
+        if (logFn_) logFn_(L"Não foi possível reconectar: " + r.error);
+        MessageBoxW(hwnd_, (L"Não foi possível reconectar ao computador remoto.\n\n" + r.error).c_str(), L"LinceDesk",
+                    MB_OK | MB_ICONINFORMATION | MB_SETFOREGROUND);
+        if (hwnd_) DestroyWindow(hwnd_);
+        return;
+    }
+    const int target = info_.currentTarget;
+    const bool sameMonitors = info_.targets.size() == r.info.targets.size();
+    session_ = r.session;
+    info_ = r.info;
+    framePosted_ = false;
+    startSession();
+    if (sameMonitors && target != info_.currentTarget) session_->requestTarget(target);
+    if (GetForegroundWindow() == hwnd_) installHook();
+    showToast(L"Reconectado.", 1, 3500);
+    if (logFn_) logFn_(L"Reconectado a " + (info_.hostName.empty() ? address_ : info_.hostName) + L".");
+    computeLayout();
+    toolbarDirty_ = statusDirty_ = true;
+    InvalidateRect(hwnd_, nullptr, FALSE);
 }
 
 void ViewerWindow::chooseMonitor() {
@@ -1093,6 +1180,11 @@ LRESULT ViewerWindow::proc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
             if (!closing_) applyRemoteCursor(*c);
             return 0;
         }
+        case kMsgClientReconnect: {
+            std::unique_ptr<ReconnectResult> r(reinterpret_cast<ReconnectResult*>(lParam));
+            finishReconnect(*r);
+            return 0;
+        }
         case kMsgClientSessionInfo: {
             std::unique_ptr<ClientSessionInfo> i(reinterpret_cast<ClientSessionInfo*>(lParam));
             if (closing_) return 0;
@@ -1277,7 +1369,7 @@ LRESULT ViewerWindow::proc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
             closeSession();
             // Drain queued callback payloads for this window so they do not leak.
             MSG m;
-            while (PeekMessageW(&m, hwnd, kMsgClientFrame, kMsgClientSessionInfo, PM_REMOVE)) {
+            while (PeekMessageW(&m, hwnd, kMsgClientFrame, kMsgClientReconnect, PM_REMOVE)) {
                 if (m.message == kMsgClientClipboard || m.message == kMsgClientClosed || m.message == kMsgClientNotice)
                     delete reinterpret_cast<std::wstring*>(m.lParam);
                 else if (m.message == kMsgClientTransfer)
@@ -1286,6 +1378,8 @@ LRESULT ViewerWindow::proc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
                     delete reinterpret_cast<ClientCursor*>(m.lParam);
                 else if (m.message == kMsgClientSessionInfo)
                     delete reinterpret_cast<ClientSessionInfo*>(m.lParam);
+                else if (m.message == kMsgClientReconnect)
+                    delete reinterpret_cast<ReconnectResult*>(m.lParam); // ~ClientSession closes the connection
             }
             SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
             hwnd_ = nullptr;

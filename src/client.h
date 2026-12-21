@@ -1,6 +1,7 @@
 #pragma once
 #include "net.h"
 #include "events.h"
+#include "filelane.h"
 #include <atomic>
 #include <mutex>
 #include <condition_variable>
@@ -61,6 +62,14 @@ public:
     void close();
     bool isAlive() const { return alive_.load(); }
 
+    // After onClosed: true when the link dropped, false when the other side ended the session on purpose.
+    bool connectionLost() const { return !peerClosed_.load(); }
+    // After a failed connectTo: true when trying again may work (network, busy), false for wrong password, refusal...
+    bool canRetry() const { return !fatal_; }
+    const std::string& host() const { return host_; }
+    uint16_t port() const { return port_; }
+    const std::string& password() const { return password_; }
+
     // Outgoing controls (thread-safe).
     void requestTarget(int idx);
     void sendMouse(uint8_t action, uint8_t button, int32_t data, uint16_t nx, uint16_t ny);
@@ -84,7 +93,10 @@ private:
     void handleMessage(uint16_t type, std::vector<uint8_t>& payload, bool& keepGoing);
     bool applyFrame(std::vector<uint8_t>& payload);
     bool applyH264(std::vector<uint8_t>& payload);
-    void publishFrame(int target);
+    void publishFrame(std::shared_ptr<std::vector<uint8_t>> frame, int target);
+    std::shared_ptr<std::vector<uint8_t>> freeFrame(size_t bytes);
+    void handleFileMessage(uint16_t type, std::vector<uint8_t>& payload);
+    void writeFileMessage(uint16_t type, std::vector<uint8_t>& payload);
     void requestKeyframe();
     std::wstring closeReason_;
     void sendPingIfDue(bool force = false);
@@ -104,7 +116,16 @@ private:
     std::thread sendThread_;
     std::mutex cbMx_;
 
-    // Frame buffer: rxFrame_ is written only by the receive thread; presentFrame_ is an immutable snapshot swapped under frameMx_.
+    std::string host_, password_;
+    uint16_t port_ = 0;
+    bool fatal_ = false;
+    std::atomic<bool> peerClosed_{false};
+    FileLane fileLane_;
+    FileWindow window_;
+
+    // presentFrame_ is an immutable snapshot swapped under frameMx_; buffers are recycled once nobody holds them.
+    // rxFrame_ accumulates tiles (LZ4 mode only) and belongs to the receive thread, like framePool_.
+    std::vector<std::shared_ptr<std::vector<uint8_t>>> framePool_;
     std::mutex frameMx_;
     std::shared_ptr<std::vector<uint8_t>> rxFrame_;
     std::shared_ptr<std::vector<uint8_t>> presentFrame_;

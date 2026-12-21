@@ -69,6 +69,10 @@ private:
     void disconnectFlow();
     void handleRemoteClosed(const std::wstring& reason);
     void closeSession();
+    void startSession();
+    struct ReconnectResult;
+    void startReconnect();
+    void finishReconnect(ReconnectResult& r);
     void showToast(const std::wstring& text, int kind, uint64_t durationMs);
     void setDarkTitleBar();
     void updateScrollbars();
@@ -77,8 +81,9 @@ private:
     void applyRemoteCursor(const ClientCursor& c);
     void releaseRemoteCursor();
     bool overRemoteImage(int x, int y) const;
-    void paintFullscreenToast(HDC hdc, const RECT& r);
-    RECT fullscreenToastRect(HDC hdc) const; // empty when there is nothing to show
+    std::wstring overlayText() const;
+    void paintOverlay(HDC hdc, const RECT& r);
+    RECT overlayRect(HDC hdc) const; // empty when there is nothing to show
 
     HINSTANCE hInst_ = nullptr;
     HWND owner_ = nullptr;
@@ -149,6 +154,8 @@ private:
     uint64_t hintUntil_ = 0;
     std::atomic<bool> framePosted_{false};
     bool closing_ = false;
+    bool reconnecting_ = false;
+    std::shared_ptr<std::atomic<bool>> reconnectCancel_;
     // Render statistics (UI thread only)
     bool profile_ = false;
     uint64_t renderedWindowStart_ = 0;

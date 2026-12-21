@@ -17,6 +17,7 @@ constexpr UINT kMsgClientTransfer = WM_APP + 23;
 constexpr UINT kMsgClientNotice = WM_APP + 24;
 constexpr UINT kMsgClientCursor = WM_APP + 25;
 constexpr UINT kMsgClientSessionInfo = WM_APP + 26;
+constexpr UINT kMsgClientReconnect = WM_APP + 27;
 constexpr UINT kMsgTray = WM_APP + 30;
 constexpr UINT kMsgEditEnter = WM_APP + 31;
 constexpr UINT kMsgBlockerEmergency = WM_APP + 41;

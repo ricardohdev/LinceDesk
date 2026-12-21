@@ -1,4 +1,5 @@
 #include "h264.h"
+#include "workpool.h"
 #include <windows.h>
 #include <mfapi.h>
 #include <mfidl.h>
@@ -10,6 +11,7 @@
 #include <cstring>
 #include <mutex>
 #include <thread>
+#include <immintrin.h>
 
 namespace h264 {
 namespace {
@@ -123,19 +125,78 @@ inline uint8_t clamp8(int v) { return uint8_t(v < 0 ? 0 : (v > 255 ? 255 : v)); 
 
 // ----------------------------- color conversion -----------------------------
 
-// Splits [0, rows) in chunks (multiples of granule) across up to 8 threads.
+// Splits [0, rows) in chunks (multiples of granule) across up to 4 threads.
 template <class F> static void parallelRows(int rows, int granule, F fn) {
     unsigned hw = std::thread::hardware_concurrency();
-    int T = std::clamp<int>(hw ? int(hw) : 2, 1, 8);
+    int T = std::clamp<int>(hw ? int(hw) : 2, 1, 4);
     if (rows < 256) T = 1;
     int chunk = ((rows + T - 1) / T + granule - 1) / granule * granule;
-    std::vector<std::thread> pool;
-    for (int t = 1; t < T; ++t) {
-        int a = t * chunk, b = std::min(rows, (t + 1) * chunk);
-        if (a < b) pool.emplace_back(fn, a, b);
+    WorkPool::instance().run(T, [&](int t) {
+        const int a = t * chunk, b = std::min(rows, (t + 1) * chunk);
+        if (a < b) fn(a, b);
+    });
+}
+
+static bool haveAvx2() {
+    static const bool ok = __builtin_cpu_supports("avx2");
+    return ok;
+}
+
+// The AVX2 kernels give exactly the same bytes as the scalar code; both return how many pixels they converted.
+__attribute__((target("avx2")))
+static int bgraToNv12RowsAvx2(const uint8_t* r0, const uint8_t* r1, uint8_t* y0, uint8_t* y1, uint8_t* uv, int w) {
+    const __m256i zero = _mm256_setzero_si256();
+    const __m256i cy = _mm256_set1_epi64x(0x0000004D0096001DLL);  // b 29, g 150, r 77
+    const __m256i cu = _mm256_set1_epi64x(int64_t(0x0000FFD5FFAB0080ULL)); // b 128, g -85, r -43
+    const __m256i cv = _mm256_set1_epi64x(int64_t(0x00000080FF95FFEBULL)); // b -21, g -107, r 128
+    const __m256i ry = _mm256_set1_epi32(128), ruv = _mm256_set1_epi32(131584);
+    const __m256i order = _mm256_setr_epi32(0, 4, 1, 5, 2, 6, 3, 7);
+    int i = 0;
+    for (; i + 8 <= w; i += 8) {
+        const __m256i a = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(r0 + i * 4));
+        const __m256i c = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(r1 + i * 4));
+        const __m256i al = _mm256_unpacklo_epi8(a, zero), ah = _mm256_unpackhi_epi8(a, zero);
+        const __m256i cl = _mm256_unpacklo_epi8(c, zero), ch = _mm256_unpackhi_epi8(c, zero);
+        const __m256i ya = _mm256_srli_epi32(_mm256_add_epi32(_mm256_hadd_epi32(_mm256_madd_epi16(al, cy), _mm256_madd_epi16(ah, cy)), ry), 8);
+        const __m256i yc = _mm256_srli_epi32(_mm256_add_epi32(_mm256_hadd_epi32(_mm256_madd_epi16(cl, cy), _mm256_madd_epi16(ch, cy)), ry), 8);
+        __m256i p = _mm256_packs_epi32(ya, yc);
+        p = _mm256_permutevar8x32_epi32(_mm256_packus_epi16(p, p), order);
+        const __m128i yy = _mm256_castsi256_si128(p);
+        _mm_storel_epi64(reinterpret_cast<__m128i*>(y0 + i), yy);
+        _mm_storel_epi64(reinterpret_cast<__m128i*>(y1 + i), _mm_srli_si128(yy, 8));
+        const __m256i sl = _mm256_add_epi16(al, cl), sh = _mm256_add_epi16(ah, ch);
+        const __m256i s = _mm256_add_epi16(_mm256_unpacklo_epi64(sl, sh), _mm256_unpackhi_epi64(sl, sh)); // 2x2 sums
+        __m256i q = _mm256_hadd_epi32(_mm256_madd_epi16(s, cu), _mm256_madd_epi16(s, cv)); // u u v v per lane
+        q = _mm256_shuffle_epi32(_mm256_srai_epi32(_mm256_add_epi32(q, ruv), 10), _MM_SHUFFLE(3, 1, 2, 0));
+        q = _mm256_packs_epi32(q, q);
+        q = _mm256_permutevar8x32_epi32(_mm256_packus_epi16(q, q), order);
+        _mm_storel_epi64(reinterpret_cast<__m128i*>(uv + i), _mm256_castsi256_si128(q));
     }
-    fn(0, std::min(rows, chunk));
-    for (auto& th : pool) th.join();
+    return i;
+}
+
+__attribute__((target("avx2")))
+static int nv12ToBgraRowAvx2(const uint8_t* yr, const uint8_t* uvr, uint8_t* o, int w) {
+    const __m256i k128 = _mm256_set1_epi16(128), ff = _mm256_set1_epi8(-1);
+    const __m256i c198 = _mm256_set1_epi16(198), c88 = _mm256_set1_epi16(88), c73 = _mm256_set1_epi16(73), c103 = _mm256_set1_epi16(103);
+    int i = 0;
+    for (; i + 16 <= w; i += 16) {
+        const __m256i y = _mm256_cvtepu8_epi16(_mm_loadu_si128(reinterpret_cast<const __m128i*>(yr + i)));
+        const __m256i t = _mm256_sub_epi16(_mm256_cvtepu8_epi16(_mm_loadu_si128(reinterpret_cast<const __m128i*>(uvr + i))), k128);
+        const __m256i u = _mm256_shufflehi_epi16(_mm256_shufflelo_epi16(t, 0xA0), 0xA0);
+        const __m256i v = _mm256_shufflehi_epi16(_mm256_shufflelo_epi16(t, 0xF5), 0xF5);
+        // 454 = 256 + 198, 183 = 256 - 73, 359 = 256 + 103: the split keeps every product inside 16 bits.
+        const __m256i db = _mm256_add_epi16(u, _mm256_srai_epi16(_mm256_add_epi16(_mm256_mullo_epi16(u, c198), k128), 8));
+        const __m256i dg = _mm256_add_epi16(v, _mm256_srai_epi16(_mm256_add_epi16(_mm256_sub_epi16(_mm256_mullo_epi16(u, c88), _mm256_mullo_epi16(v, c73)), k128), 8));
+        const __m256i dr = _mm256_add_epi16(v, _mm256_srai_epi16(_mm256_add_epi16(_mm256_mullo_epi16(v, c103), k128), 8));
+        const __m256i b = _mm256_add_epi16(y, db), g = _mm256_sub_epi16(y, dg), r = _mm256_add_epi16(y, dr);
+        const __m256i bg = _mm256_unpacklo_epi8(_mm256_packus_epi16(b, b), _mm256_packus_epi16(g, g));
+        const __m256i ra = _mm256_unpacklo_epi8(_mm256_packus_epi16(r, r), ff);
+        const __m256i lo = _mm256_unpacklo_epi16(bg, ra), hi = _mm256_unpackhi_epi16(bg, ra);
+        _mm256_storeu_si256(reinterpret_cast<__m256i*>(o + i * 4), _mm256_permute2x128_si256(lo, hi, 0x20));
+        _mm256_storeu_si256(reinterpret_cast<__m256i*>(o + i * 4 + 32), _mm256_permute2x128_si256(lo, hi, 0x31));
+    }
+    return i;
 }
 
 static inline void rgbToY4(const uint8_t* a, const uint8_t* b, const uint8_t* c, const uint8_t* d,
@@ -163,7 +224,7 @@ void bgraToNv12(const uint8_t* src, int srcStride, int w, int h,
             uint8_t* y0 = yPlane + size_t(j) * yPitch;
             uint8_t* y1 = y0 + yPitch;
             uint8_t* uv = uvPlane + size_t(j / 2) * uvPitch;
-            int i = 0;
+            int i = haveAvx2() ? bgraToNv12RowsAvx2(r0, r1, y0, y1, uv, wEven) : 0;
             for (; i < wEven; i += 2) {
                 const uint8_t* a = r0 + i * 4;
                 const uint8_t* c = r1 + i * 4;
@@ -184,7 +245,7 @@ void nv12ToBgra(const uint8_t* yPlane, int yPitch, const uint8_t* uvPlane, int u
             const uint8_t* yr = yPlane + size_t(j) * yPitch;
             const uint8_t* uvr = uvPlane + size_t(j / 2) * uvPitch;
             uint8_t* o = dst + size_t(j) * dstStride;
-            for (int i = 0; i < w; i += 2) {
+            for (int i = haveAvx2() ? nv12ToBgraRowAvx2(yr, uvr, o, w) : 0; i < w; i += 2) {
                 int u = uvr[i] - 128;
                 int v = uvr[i + 1] - 128;
                 int db = (454 * u + 128) >> 8;

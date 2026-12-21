@@ -283,6 +283,26 @@ int main() {
     }
     DeleteFileW(downPath.c_str());
 
+    // A larger file exercises flow control and the file threads; content must arrive intact.
+    {
+        const std::wstring name = L"lince_test_big_" + std::to_wstring(GetTickCount64()) + L".bin";
+        const std::wstring path = makeTempFile(name, 20000000);
+        std::wstring e, saved;
+        expect(client->sendFile(path, e), "large file offered");
+        expect(waitFor([&] {
+            for (auto& ev : eventsSnapshot())
+                if (ev.type == ServerEventType::Transfer && ev.direction == 1 && ev.done && !ev.failed && ev.text == name) { saved = ev.detail; return true; }
+            return false;
+        }, 20000), "large file received");
+        auto slurp = [](const std::wstring& p) {
+            std::ifstream f(std::filesystem::path(p), std::ios::binary);
+            return std::vector<char>(std::istreambuf_iterator<char>(f), {});
+        };
+        expect(!saved.empty() && slurp(path) == slurp(saved), "large file content is identical");
+        if (!saved.empty()) DeleteFileW(saved.c_str());
+        DeleteFileW(path.c_str());
+    }
+
     // Server-initiated disconnect.
     server.disconnectActive(L"Teste de encerramento");
     bool closed = waitFor([&] { std::lock_guard<std::mutex> lk(cbMx); return remoteClosed.load(); }, 3000);

@@ -1,4 +1,5 @@
 #include "scaler.h"
+#include "workpool.h"
 #include <algorithm>
 #include <cmath>
 #include <cstring>
@@ -27,16 +28,11 @@ int pickThreads(int workPixels) {
 template <typename Fn>
 void runRows(int totalRows, int threads, Fn&& fn) {
     if (threads <= 1) { fn(0, totalRows); return; }
-    std::vector<std::thread> pool;
-    pool.reserve(size_t(threads - 1));
-    int chunk = (totalRows + threads - 1) / threads;
-    for (int t = 1; t < threads; ++t) {
-        int a = std::min(totalRows, t * chunk), b = std::min(totalRows, (t + 1) * chunk);
-        if (a >= b) continue;
-        pool.emplace_back([&fn, a, b] { fn(a, b); });
-    }
-    fn(0, std::min(totalRows, chunk));
-    for (auto& th : pool) th.join();
+    const int chunk = (totalRows + threads - 1) / threads;
+    WorkPool::instance().run(threads, [&](int t) {
+        const int a = std::min(totalRows, t * chunk), b = std::min(totalRows, (t + 1) * chunk);
+        if (a < b) fn(a, b);
+    });
 }
 
 // ---------------- Portable scalar kernels (weights layout: weights[tap * dstDim + index]) ----------------

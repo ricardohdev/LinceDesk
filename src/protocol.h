@@ -47,12 +47,14 @@ enum MsgType : uint16_t {
     MSG_FRAME_ACK = 18,     // C->S : u32 frameId (sent on receipt; drives congestion control)
     MSG_REQUEST_KEYFRAME = 19, // C->S : decoder (re)started and needs an IDR frame
     MSG_CURSOR = 20,        // S->C : u8 CursorKind, then u16 system cursor id, or u16 w, h, hotX, hotY + w*h BGRA
+    MSG_FILE_ACK = 21,      // both : u32 id (one per MSG_FILE_CHUNK, after it was written to disk)
 };
 
 // Capabilities appended by the client to MSG_CLIENT_HELLO (u32 after the version). Older servers ignore them.
 enum ClientCaps : uint32_t {
     CAP_H264 = 1,
     CAP_CURSOR = 2, // understands MSG_CURSOR
+    CAP_FILE_ACK = 4, // acknowledges MSG_FILE_CHUNK
 };
 
 enum CursorKind : uint8_t {
@@ -102,6 +104,7 @@ enum SessionFlags : uint32_t {
     SF_CLIPBOARD = 1,
     SF_FILES = 2,
     SF_H264 = 4,
+    SF_FILE_ACK = 8, // the server acknowledges MSG_FILE_CHUNK
 };
 
 } // namespace proto
