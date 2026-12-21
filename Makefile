@@ -3,8 +3,8 @@ WINDRES ?= windres
 CXXFLAGS ?= -std=c++20 -O2 -Wall -Wextra -Wno-unused-parameter -Wno-missing-field-initializers -DUNICODE -D_UNICODE -DWIN32_LEAN_AND_MEAN -DNOMINMAX -MMD -MP
 LDFLAGS_GUI = -mwindows -municode -static -static-libgcc -static-libstdc++ -s
 LIBS = -lws2_32 -lbcrypt -liphlpapi -lshlwapi -lole32 -luuid -lshell32 -ladvapi32 -luser32 -lgdi32 -lwtsapi32 -lcrypt32 -lcomctl32 -lcomdlg32 -lgdiplus -lwinmm -ld3d11 -ldxgi -lmfplat -lmfuuid -loleaut32
-CORE_SRCS = src/common.cpp src/crypto.cpp src/codec.cpp src/net.cpp src/capture.cpp src/input.cpp src/h264.cpp
-SRCS = src/main.cpp src/launcher.cpp src/viewer.cpp src/ui_theme.cpp src/server.cpp src/client.cpp src/scaler.cpp $(CORE_SRCS)
+CORE_SRCS = src/common.cpp src/crypto.cpp src/codec.cpp src/net.cpp src/capture.cpp src/input.cpp src/h264.cpp src/scaler.cpp
+SRCS = src/main.cpp src/launcher.cpp src/viewer.cpp src/ui_theme.cpp src/server.cpp src/client.cpp $(CORE_SRCS)
 OBJS = $(patsubst src/%.cpp,build/%.o,$(SRCS))
 TEST_LIBS = -lws2_32 -lbcrypt -liphlpapi -lshlwapi -lole32 -luuid -lshell32 -ladvapi32 -luser32 -lgdi32 -lwtsapi32 -lcrypt32 -lwinmm -ld3d11 -ldxgi -lmfplat -lmfuuid -loleaut32
 

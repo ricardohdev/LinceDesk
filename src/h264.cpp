@@ -9,6 +9,7 @@
 #include <algorithm>
 #include <cstring>
 #include <mutex>
+#include <thread>
 
 namespace h264 {
 namespace {
@@ -122,53 +123,82 @@ inline uint8_t clamp8(int v) { return uint8_t(v < 0 ? 0 : (v > 255 ? 255 : v)); 
 
 // ----------------------------- color conversion -----------------------------
 
+// Splits [0, rows) in chunks (multiples of granule) across up to 8 threads.
+template <class F> static void parallelRows(int rows, int granule, F fn) {
+    unsigned hw = std::thread::hardware_concurrency();
+    int T = std::clamp<int>(hw ? int(hw) : 2, 1, 8);
+    if (rows < 256) T = 1;
+    int chunk = ((rows + T - 1) / T + granule - 1) / granule * granule;
+    std::vector<std::thread> pool;
+    for (int t = 1; t < T; ++t) {
+        int a = t * chunk, b = std::min(rows, (t + 1) * chunk);
+        if (a < b) pool.emplace_back(fn, a, b);
+    }
+    fn(0, std::min(rows, chunk));
+    for (auto& th : pool) th.join();
+}
+
+static inline void rgbToY4(const uint8_t* a, const uint8_t* b, const uint8_t* c, const uint8_t* d,
+                           uint8_t* y0, uint8_t* y1, uint8_t* uv) {
+    y0[0] = uint8_t((77 * a[2] + 150 * a[1] + 29 * a[0] + 128) >> 8);
+    y0[1] = uint8_t((77 * b[2] + 150 * b[1] + 29 * b[0] + 128) >> 8);
+    y1[0] = uint8_t((77 * c[2] + 150 * c[1] + 29 * c[0] + 128) >> 8);
+    y1[1] = uint8_t((77 * d[2] + 150 * d[1] + 29 * d[0] + 128) >> 8);
+    int sb = a[0] + b[0] + c[0] + d[0];
+    int sg = a[1] + b[1] + c[1] + d[1];
+    int sr = a[2] + b[2] + c[2] + d[2];
+    // Average of the 4 pixels (sums are x4, hence >> 10); offset keeps the value non-negative and rounds.
+    uv[0] = clamp8((-43 * sr - 85 * sg + 128 * sb + 131584) >> 10);
+    uv[1] = clamp8((128 * sr - 107 * sg - 21 * sb + 131584) >> 10);
+}
+
 void bgraToNv12(const uint8_t* src, int srcStride, int w, int h,
                 uint8_t* yPlane, int yPitch, uint8_t* uvPlane, int uvPitch, int codedW, int codedH) {
     // Full-range BT.601. Padding outside w x h replicates the edge pixels.
-    for (int j = 0; j < codedH; j += 2) {
-        const uint8_t* r0 = src + size_t(std::min(j, h - 1)) * srcStride;
-        const uint8_t* r1 = src + size_t(std::min(j + 1, h - 1)) * srcStride;
-        uint8_t* y0 = yPlane + size_t(j) * yPitch;
-        uint8_t* y1 = y0 + yPitch;
-        uint8_t* uv = uvPlane + size_t(j / 2) * uvPitch;
-        for (int i = 0; i < codedW; i += 2) {
-            int i0 = std::min(i, w - 1), i1 = std::min(i + 1, w - 1);
-            const uint8_t* p[4] = { r0 + i0 * 4, r0 + i1 * 4, r1 + i0 * 4, r1 + i1 * 4 };
-            int sb = 0, sg = 0, sr = 0;
-            for (int k = 0; k < 4; ++k) {
-                int b = p[k][0], g = p[k][1], r = p[k][2];
-                sb += b; sg += g; sr += r;
-                uint8_t yv = uint8_t((77 * r + 150 * g + 29 * b + 128) >> 8);
-                if (k == 0) y0[i] = yv;
-                else if (k == 1) y0[i + 1] = yv;
-                else if (k == 2) y1[i] = yv;
-                else y1[i + 1] = yv;
+    parallelRows(codedH, 2, [=](int j0, int j1) {
+        const int wEven = std::min(w & ~1, codedW);
+        for (int j = j0; j < j1; j += 2) {
+            const uint8_t* r0 = src + size_t(std::min(j, h - 1)) * srcStride;
+            const uint8_t* r1 = src + size_t(std::min(j + 1, h - 1)) * srcStride;
+            uint8_t* y0 = yPlane + size_t(j) * yPitch;
+            uint8_t* y1 = y0 + yPitch;
+            uint8_t* uv = uvPlane + size_t(j / 2) * uvPitch;
+            int i = 0;
+            for (; i < wEven; i += 2) {
+                const uint8_t* a = r0 + i * 4;
+                const uint8_t* c = r1 + i * 4;
+                rgbToY4(a, a + 4, c, c + 4, y0 + i, y1 + i, uv + i);
             }
-            // Average of 4 pixels, still scaled by 4.
-            int u = (-43 * sr - 85 * sg + 128 * sb + 4 * 128) / (4 * 256) + 128;
-            int v = (128 * sr - 107 * sg - 21 * sb + 4 * 128) / (4 * 256) + 128;
-            uv[i] = clamp8(u);
-            uv[i + 1] = clamp8(v);
+            for (; i < codedW; i += 2) { // right padding / odd width
+                int i0 = std::min(i, w - 1), i1 = std::min(i + 1, w - 1);
+                rgbToY4(r0 + i0 * 4, r0 + i1 * 4, r1 + i0 * 4, r1 + i1 * 4, y0 + i, y1 + i, uv + i);
+            }
         }
-    }
+    });
 }
 
 void nv12ToBgra(const uint8_t* yPlane, int yPitch, const uint8_t* uvPlane, int uvPitch,
                 int w, int h, uint8_t* dst, int dstStride) {
-    for (int j = 0; j < h; ++j) {
-        const uint8_t* yr = yPlane + size_t(j) * yPitch;
-        const uint8_t* uvr = uvPlane + size_t(j / 2) * uvPitch;
-        uint8_t* o = dst + size_t(j) * dstStride;
-        for (int i = 0; i < w; ++i) {
-            int y = yr[i];
-            int u = uvr[(i & ~1)] - 128;
-            int v = uvr[(i & ~1) + 1] - 128;
-            o[i * 4 + 0] = clamp8(y + ((454 * u + 128) >> 8));
-            o[i * 4 + 1] = clamp8(y - ((88 * u + 183 * v + 128) >> 8));
-            o[i * 4 + 2] = clamp8(y + ((359 * v + 128) >> 8));
-            o[i * 4 + 3] = 255;
+    parallelRows(h, 2, [=](int j0, int j1) {
+        for (int j = j0; j < j1; ++j) {
+            const uint8_t* yr = yPlane + size_t(j) * yPitch;
+            const uint8_t* uvr = uvPlane + size_t(j / 2) * uvPitch;
+            uint8_t* o = dst + size_t(j) * dstStride;
+            for (int i = 0; i < w; i += 2) {
+                int u = uvr[i] - 128;
+                int v = uvr[i + 1] - 128;
+                int db = (454 * u + 128) >> 8;
+                int dg = (88 * u + 183 * v + 128) >> 8;
+                int dr = (359 * v + 128) >> 8;
+                int y = yr[i];
+                o[i * 4 + 0] = clamp8(y + db); o[i * 4 + 1] = clamp8(y - dg); o[i * 4 + 2] = clamp8(y + dr); o[i * 4 + 3] = 255;
+                if (i + 1 < w) {
+                    y = yr[i + 1];
+                    o[i * 4 + 4] = clamp8(y + db); o[i * 4 + 5] = clamp8(y - dg); o[i * 4 + 6] = clamp8(y + dr); o[i * 4 + 7] = 255;
+                }
+            }
         }
-    }
+    });
 }
 
 bool decoderAvailable() {

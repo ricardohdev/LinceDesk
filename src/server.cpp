@@ -5,6 +5,7 @@
 #include "input.h"
 #include "common.h"
 #include "h264.h"
+#include "scaler.h"
 #include <algorithm>
 #include <deque>
 #include <unordered_map>
@@ -628,10 +629,35 @@ private:
         uint64_t ctlWindowStartUs = net::nowUs(), ctlBytes = 0, lastDecreaseUs = 0;
         uint64_t baseDelayUs = UINT64_MAX, baseResetUs = net::nowUs();
 
-        auto setupEncoder = [&](int w, int h) -> bool {
+        // Only the stream is downscaled: capture, input mapping (normalized coordinates) and the remote desktop stay native.
+        int kMaxStreamW = 1920, kMaxStreamH = 1080;
+        {
+            // Optional override, e.g. LINCEDESK_STREAM_MAX=1280x720 (lower = less data).
+            wchar_t ev[32] = {};
+            int mw = 0, mh = 0;
+            if (GetEnvironmentVariableW(L"LINCEDESK_STREAM_MAX", ev, 32) > 0 && swscanf(ev, L"%dx%d", &mw, &mh) == 2 &&
+                mw >= 320 && mh >= 240 && mw <= 8192 && mh <= 8192) {
+                kMaxStreamW = mw;
+                kMaxStreamH = mh;
+            }
+        }
+        FastScaler streamScaler;
+        std::vector<uint8_t> scaledFrame;
+        auto streamSize = [&](int w, int h, int& sw, int& sh) {
+            sw = w; sh = h;
+            if (w > kMaxStreamW || h > kMaxStreamH) {
+                double s = std::min(double(kMaxStreamW) / w, double(kMaxStreamH) / h);
+                sw = std::max(16, int(w * s) & ~1);
+                sh = std::max(16, int(h * s) & ~1);
+            }
+        };
+
+        auto setupEncoder = [&](int srcW, int srcH) -> bool {
+            int w = 0, h = 0;
+            streamSize(srcW, srcH, w, h);
             double px = double(w) * double(h);
             maxKbps = std::clamp(int(px * fps_ * 0.2 / 1000.0), 4000, 30000);
-            if (bitrateKbps == 0) bitrateKbps = std::min(maxKbps, 3000);
+            if (bitrateKbps == 0) bitrateKbps = std::min(maxKbps, 8000); // LAN-friendly start; the controller backs off quickly if needed
             bitrateKbps = std::clamp(bitrateKbps, minKbps, maxKbps);
             std::wstring err;
             if (!enc.init(w, h, fps_, bitrateKbps, err)) {
@@ -642,16 +668,25 @@ private:
                 return false;
             }
             haveEncoded = false;
-            log(0, L"Vídeo: H.264 via " + enc.name() + L" (" + std::to_wstring(w) + L"x" + std::to_wstring(h) +
+            std::wstring scaleNote = (w != srcW || h != srcH)
+                ? L" a partir da tela de " + std::to_wstring(srcW) + L"x" + std::to_wstring(srcH) : L"";
+            log(0, L"Vídeo: H.264 via " + enc.name() + L" (" + std::to_wstring(w) + L"x" + std::to_wstring(h) + scaleNote +
                    L", " + std::to_wstring(bitrateKbps) + L" kbps iniciais, ajuste automático até " + std::to_wstring(maxKbps) + L" kbps).");
             return true;
         };
 
         // Returns false only when the connection failed.
-        auto sendH264 = [&](const uint8_t* src, int w, int h, int tgt, bool key) -> bool {
+        auto sendH264 = [&](const uint8_t* src, int srcW, int srcH, int tgt, bool key) -> bool {
+            int w = 0, h = 0;
+            streamSize(srcW, srcH, w, h);
             if (!enc.ready() || enc.width() != w || enc.height() != h) {
-                if (!setupEncoder(w, h)) return true;
+                if (!setupEncoder(srcW, srcH)) return true;
                 key = true;
+            }
+            if (w != srcW || h != srcH) {
+                scaledFrame.resize(size_t(w) * h * 4);
+                streamScaler.resize(src, srcW, srcH, scaledFrame.data(), w, h);
+                src = scaledFrame.data();
             }
             bool isKey = false;
             if (!enc.encode(src, w * 4, key, au, isKey)) {
@@ -721,8 +756,8 @@ private:
             if (queueUs > 150000 || oldestAge > 400000 || avg > 300000) {
                 next = int(bitrateKbps * 0.7);
                 lastDecreaseUs = now;
-            } else if (queueUs < 50000 && oldestAge < 200000 && sentKbps > bitrateKbps * 0.5 && now - lastDecreaseUs > 3000000) {
-                next = int(bitrateKbps * 1.15) + 50;
+            } else if (queueUs < 50000 && oldestAge < 200000 && sentKbps > bitrateKbps * 0.5 && now - lastDecreaseUs > 2000000) {
+                next = int(bitrateKbps * 1.25) + 100; // ramp up fast when the link drains everything (video, scrolling)
             }
             next = std::clamp(next, minKbps, maxKbps);
             if (next != bitrateKbps) {
