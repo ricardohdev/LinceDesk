@@ -233,6 +233,7 @@ void Config::load() {
             else if (k == "rememberClientPassword") rememberClientPassword = (v == "1");
             else if (k == "clipboardSync") clipboardSync = (v == "1");
             else if (k == "keepAwake") keepAwake = (v == "1");
+            else if (k == "gpuEncode") gpuEncode = (v == "1");
             else if (k == "lastHost") lastHost = v;
             else if (k == "lastPort") lastPort = std::stoi(v);
             else if (k == "hostPassEnc") hostEnc = v;
@@ -260,6 +261,7 @@ void Config::save() const {
     f << "rememberClientPassword=" << (rememberClientPassword ? 1 : 0) << "\r\n";
     f << "clipboardSync=" << (clipboardSync ? 1 : 0) << "\r\n";
     f << "keepAwake=" << (keepAwake ? 1 : 0) << "\r\n";
+    f << "gpuEncode=" << (gpuEncode ? 1 : 0) << "\r\n";
     f << "lastHost=" << lastHost << "\r\n";
     f << "lastPort=" << lastPort << "\r\n";
     f << "hostPassEnc=" << protectSecret(hostPassword) << "\r\n";

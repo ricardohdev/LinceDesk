@@ -92,6 +92,7 @@ private:
     void toggleBlockInput();
     void toggleClipboard();
     void toggleKeepAwake();
+    void toggleGpuEncode();
     void freeFirewall();
     void elevate();
     void doConnect();

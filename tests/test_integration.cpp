@@ -196,12 +196,16 @@ int main() {
         m.primary = true;
         m.label = L"Monitor de teste";
         m.device = L"TESTE";
+        server.setGpuEncode(true); // switching encoders mid-session must be seamless, with or without a capable card
         setMonitorsForTest({ m });
         int nw = 0, nh = 0;
         expect(waitFor([&] { return client->frameSize(nw, nh) && nw == 800 && nh == 600; }, 5000), "stream follows a resolution change");
         expect(infoTargets.load() == 1, "client received the new monitor list");
         setMonitorsForTest({});
         expect(waitFor([&] { return client->frameSize(nw, nh) && nw == fw && nh == fh; }, 5000), "stream returns to the original resolution");
+        server.setGpuEncode(false);
+        for (auto& ev : eventsSnapshot())
+            if (ev.text.find(L"H.264 via") != std::wstring::npos) printf("      %ls\n", ev.text.c_str());
     }
 
     // Busy rejection while first client connected.

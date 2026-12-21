@@ -701,6 +701,7 @@ private:
         // ---------------- H.264 with congestion-controlled bitrate ----------------
         const bool clientH264 = (clientCaps_ & proto::CAP_H264) != 0;
         h264::Encoder enc;
+        bool encGpu = false; // what the user asked for when enc was created
         bool h264Active = false, h264Failed = false, haveEncoded = false;
         int bitrateKbps = 0;
         const int minKbps = 400;
@@ -743,7 +744,8 @@ private:
             if (bitrateKbps == 0) bitrateKbps = std::min(maxKbps, 8000); // LAN-friendly start; the controller backs off quickly if needed
             bitrateKbps = std::clamp(bitrateKbps, minKbps, maxKbps);
             std::wstring err;
-            if (!enc.init(w, h, fps_, bitrateKbps, err)) {
+            encGpu = server_->gpuEncode_.load();
+            if (!enc.init(w, h, fps_, bitrateKbps, err, encGpu)) {
                 log(2, L"H.264 indisponível neste computador (" + err + L"); usando o modo compatível (LZ4).");
                 h264Failed = true;
                 h264Active = false;
@@ -753,6 +755,8 @@ private:
             haveEncoded = false;
             std::wstring scaleNote = (w != srcW || h != srcH)
                 ? L" a partir da tela de " + std::to_wstring(srcW) + L"x" + std::to_wstring(srcH) : L"";
+            if (encGpu && !enc.hardware())
+                log(2, L"A placa de vídeo não pôde codificar nesta resolução e taxa de quadros; usando o processador.");
             log(0, L"Vídeo: H.264 via " + enc.name() + L" (" + std::to_wstring(w) + L"x" + std::to_wstring(h) + scaleNote +
                    L", " + std::to_wstring(bitrateKbps) + L" kbps iniciais, ajuste automático até " + std::to_wstring(maxKbps) + L" kbps).");
             return true;
@@ -762,7 +766,7 @@ private:
         auto sendH264 = [&](const uint8_t* src, int srcW, int srcH, int tgt, bool key) -> bool {
             int w = 0, h = 0;
             streamSize(srcW, srcH, w, h);
-            if (!enc.ready() || enc.width() != w || enc.height() != h) {
+            if (!enc.ready() || enc.width() != w || enc.height() != h || encGpu != server_->gpuEncode_.load()) {
                 if (!setupEncoder(srcW, srcH)) return true;
                 key = true;
             }
@@ -1221,6 +1225,7 @@ bool Server::start(const ServerOptions& opt, HWND notify, std::wstring& err) {
     opt_.fps = std::clamp(opt_.fps, 5, 60);
     requireApproval_ = opt_.requireApproval;
     clipboard_ = opt_.clipboard;
+    gpuEncode_ = opt_.gpuEncode;
     { std::lock_guard<std::mutex> lk(passwordMx_); password_ = opt_.password; }
     {
         std::lock_guard<std::mutex> lk(targetsMx_);

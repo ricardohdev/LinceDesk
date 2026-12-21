@@ -8,6 +8,8 @@
 #include <codecapi.h>
 #include <strmif.h>
 #include <algorithm>
+#include <chrono>
+#include <condition_variable>
 #include <cstring>
 #include <mutex>
 #include <thread>
@@ -19,6 +21,7 @@ namespace {
 const GUID kLowLatency = { STATIC_CODECAPI_AVLowLatencyMode };
 const GUID kRateControl = { STATIC_CODECAPI_AVEncCommonRateControlMode };
 const GUID kMeanBitRate = { STATIC_CODECAPI_AVEncCommonMeanBitRate };
+const GUID kMaxBitRate = { STATIC_CODECAPI_AVEncCommonMaxBitRate };
 const GUID kGopSize = { STATIC_CODECAPI_AVEncMPVGOPSize };
 const GUID kForceKey = { STATIC_CODECAPI_AVEncVideoForceKeyFrame };
 const GUID kQualityVsSpeed = { STATIC_CODECAPI_AVEncCommonQualityVsSpeed };
@@ -78,6 +81,82 @@ IMFTransform* findMft(const GUID& category, const GUID& inSub, const GUID& outSu
     CoTaskMemFree(acts);
     return t;
 }
+
+std::vector<IMFActivate*> hardwareEncoders() {
+    MFT_REGISTER_TYPE_INFO in{ MFMediaType_Video, MFVideoFormat_NV12 };
+    MFT_REGISTER_TYPE_INFO out{ MFMediaType_Video, MFVideoFormat_H264 };
+    IMFActivate** acts = nullptr;
+    UINT32 count = 0;
+    std::vector<IMFActivate*> r;
+    if (FAILED(MFTEnumEx(MFT_CATEGORY_VIDEO_ENCODER, MFT_ENUM_FLAG_HARDWARE | MFT_ENUM_FLAG_SORTANDFILTER, &in, &out, &acts, &count))) return r;
+    r.assign(acts, acts + count);
+    CoTaskMemFree(acts);
+    return r;
+}
+
+// Hardware MFTs are asynchronous: they announce through events when they want input or have output.
+class MftEvents final : public IMFAsyncCallback {
+public:
+    explicit MftEvents(IMFMediaEventGenerator* g) : gen_(g) { gen_->AddRef(); }
+
+    bool start() { return SUCCEEDED(gen_->BeginGetEvent(this, nullptr)); }
+    bool waitInput(int ms) { return wait(needInput_, ms); }
+    bool waitOutput(int ms) { return wait(haveOutput_, ms); }
+    void close() {
+        std::lock_guard<std::mutex> lk(mx_);
+        failed_ = true;
+        cv_.notify_all();
+    }
+
+    STDMETHODIMP QueryInterface(REFIID riid, void** v) override {
+        if (!v) return E_POINTER;
+        if (riid == __uuidof(IUnknown) || riid == __uuidof(IMFAsyncCallback)) { *v = this; AddRef(); return S_OK; }
+        *v = nullptr;
+        return E_NOINTERFACE;
+    }
+    STDMETHODIMP_(ULONG) AddRef() override { return ULONG(InterlockedIncrement(&refs_)); }
+    STDMETHODIMP_(ULONG) Release() override {
+        const LONG n = InterlockedDecrement(&refs_);
+        if (n == 0) delete this;
+        return ULONG(n);
+    }
+    STDMETHODIMP GetParameters(DWORD*, DWORD*) override { return E_NOTIMPL; }
+    STDMETHODIMP Invoke(IMFAsyncResult* res) override {
+        IMFMediaEvent* ev = nullptr;
+        MediaEventType type = MEUnknown;
+        HRESULT status = S_OK;
+        bool ok = SUCCEEDED(gen_->EndGetEvent(res, &ev)) && ev;
+        if (ok) {
+            ev->GetType(&type);
+            ev->GetStatus(&status);
+            ev->Release();
+        }
+        std::lock_guard<std::mutex> lk(mx_);
+        if (!ok || FAILED(status) || type == MEError) failed_ = true;
+        else if (type == METransformNeedInput) ++needInput_;
+        else if (type == METransformHaveOutput) ++haveOutput_;
+        if (!failed_ && FAILED(gen_->BeginGetEvent(this, nullptr))) failed_ = true;
+        cv_.notify_all();
+        return S_OK;
+    }
+
+private:
+    ~MftEvents() { gen_->Release(); }
+    bool wait(int& counter, int ms) {
+        std::unique_lock<std::mutex> lk(mx_);
+        cv_.wait_for(lk, std::chrono::milliseconds(ms), [&] { return failed_ || counter > 0; });
+        if (failed_ || counter <= 0) return false;
+        --counter;
+        return true;
+    }
+
+    LONG refs_ = 1;
+    IMFMediaEventGenerator* gen_;
+    std::mutex mx_;
+    std::condition_variable cv_;
+    int needInput_ = 0, haveOutput_ = 0;
+    bool failed_ = false;
+};
 
 HRESULT setU32(ICodecAPI* api, const GUID& g, UINT32 v) {
     VARIANT var;
@@ -281,8 +360,11 @@ bool decoderAvailable() {
 // ----------------------------------- encoder -----------------------------------
 
 struct Encoder::Impl {
+    static constexpr int kHwTimeoutMs = 500;
     ComScope com;
     IMFTransform* mft = nullptr;
+    MftEvents* events = nullptr;    // set only for hardware encoders
+    bool hardwareBroken = false;    // failed once: stay on the CPU for the rest of the session
     ICodecAPI* api = nullptr;
     int w = 0, h = 0, cw = 0, ch = 0, fps = 30;
     LONGLONG frameIndex = 0;
@@ -296,6 +378,15 @@ struct Encoder::Impl {
             mft->ProcessMessage(MFT_MESSAGE_NOTIFY_END_OF_STREAM, 0);
             mft->ProcessMessage(MFT_MESSAGE_NOTIFY_END_STREAMING, 0);
         }
+        if (events) {
+            events->close();
+            IMFShutdown* sd = nullptr;
+            if (SUCCEEDED(mft->QueryInterface(__uuidof(IMFShutdown), reinterpret_cast<void**>(&sd)))) {
+                sd->Shutdown();
+                sd->Release();
+            }
+        }
+        safeRelease(events);
         safeRelease(api);
         safeRelease(mft);
         seqHeader.clear();
@@ -326,6 +417,7 @@ struct Encoder::Impl {
                 hr = mft->SetOutputType(0, t, 0);
                 t->Release();
                 if (FAILED(hr)) return false;
+                if (events && !events->waitOutput(kHwTimeoutMs)) return false; // announced again after the change
                 continue;
             }
             if (FAILED(hr)) {
@@ -347,6 +439,7 @@ struct Encoder::Impl {
             }
             safeRelease(ob.pSample);
             safeRelease(ob.pEvents);
+            if (events) return true; // one output per event
         }
     }
 };
@@ -354,6 +447,7 @@ struct Encoder::Impl {
 Encoder::Encoder() : p_(new Impl) {}
 Encoder::~Encoder() { shutdown(); delete p_; }
 bool Encoder::ready() const { return p_->mft != nullptr; }
+bool Encoder::hardware() const { return p_->events != nullptr; }
 int Encoder::width() const { return p_->w; }
 int Encoder::height() const { return p_->h; }
 int Encoder::codedWidth() const { return p_->cw; }
@@ -365,14 +459,82 @@ void Encoder::shutdown() {
     p_->com.leave();
 }
 
-bool Encoder::init(int width, int height, int fps, int bitrateKbps, std::wstring& err) {
+bool Encoder::init(int width, int height, int fps, int bitrateKbps, std::wstring& err, bool allowHardware) {
     shutdown();
     if (width < 16 || height < 16) { err = L"Resolução pequena demais para H.264."; return false; }
     if (!mfStartup()) { err = L"Media Foundation indisponível neste Windows."; return false; }
     Impl& m = *p_;
     m.com.enter();
+    if (allowHardware && !m.hardwareBroken) {
+        bool ok = false;
+        for (IMFActivate* act : hardwareEncoders()) {
+            if (!ok && SUCCEEDED(act->ActivateObject(__uuidof(IMFTransform), reinterpret_cast<void**>(&m.mft)))) {
+                WCHAR* fn = nullptr;
+                UINT32 len = 0;
+                if (SUCCEEDED(act->GetAllocatedString(MFT_FRIENDLY_NAME_Attribute, &fn, &len)) && fn) {
+                    m.name = fn;
+                    CoTaskMemFree(fn);
+                }
+                IMFAttributes* attrs = nullptr;
+                IMFMediaEventGenerator* gen = nullptr;
+                if (SUCCEEDED(m.mft->GetAttributes(&attrs))) {
+                    attrs->SetUINT32(MF_TRANSFORM_ASYNC_UNLOCK, TRUE);
+                    attrs->Release();
+                }
+                if (SUCCEEDED(m.mft->QueryInterface(__uuidof(IMFMediaEventGenerator), reinterpret_cast<void**>(&gen)))) {
+                    m.events = new MftEvents(gen);
+                    gen->Release();
+                    ok = m.events->start() && configure(width, height, fps, bitrateKbps, err) && selfTest();
+                }
+                if (!ok) m.release();
+            }
+            act->Release();
+        }
+        if (ok) return true;
+        m.hardwareBroken = true;
+        err.clear();
+    }
     m.mft = findMft(MFT_CATEGORY_VIDEO_ENCODER, MFVideoFormat_NV12, MFVideoFormat_H264, m.name);
     if (!m.mft) { err = L"Nenhum codificador H.264 disponível."; shutdown(); return false; }
+    if (configure(width, height, fps, bitrateKbps, err)) return true;
+    shutdown();
+    return false;
+}
+
+// Drivers can accept the format and still buffer frames, ignore keyframe requests or output garbage.
+bool Encoder::selfTest() {
+    Impl& m = *p_;
+    const int w = m.w, h = m.h;
+    std::vector<uint8_t> src(size_t(w) * h * 4), back(src.size()), au;
+    Decoder dec;
+    std::wstring err;
+    if (!dec.init(m.cw, m.ch, err)) return false;
+    double lastMs = 0;
+    for (int i = 0; i < 4; ++i) {
+        for (int y = 0; y < h; ++y)
+            for (int x = 0; x < w; ++x) {
+                uint8_t* p = &src[(size_t(y) * w + x) * 4];
+                p[0] = x < w / 2 ? 40 : 210;
+                p[1] = y < h / 2 ? 60 : 190;
+                p[2] = uint8_t(80 + i * 30);
+                p[3] = 255;
+            }
+        const bool wantKey = i == 0 || i == 2;
+        bool key = false, got = false;
+        const auto t0 = std::chrono::steady_clock::now();
+        if (!encode(src.data(), w * 4, wantKey, au, key) || au.empty() || (wantKey && !key)) return false;
+        lastMs = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+        if (!dec.decode(au.data(), au.size(), w, h, back.data(), got) || !got) return false;
+        uint64_t diff = 0, n = 0;
+        for (size_t k = 0; k + 2 < src.size(); k += 4 * 37, ++n)
+            for (int c = 0; c < 3; ++c) diff += uint64_t(std::abs(int(src[k + c]) - int(back[k + c])));
+        if (diff > n * 3 * 10) return false;
+    }
+    return lastMs < 800.0 / m.fps; // leaves time for capture and sending
+}
+
+bool Encoder::configure(int width, int height, int fps, int bitrateKbps, std::wstring& err) {
+    Impl& m = *p_;
     m.w = width; m.h = height;
     m.cw = alignCoded(width); m.ch = alignCoded(height);
     m.fps = std::max(1, fps);
@@ -380,7 +542,9 @@ bool Encoder::init(int width, int height, int fps, int bitrateKbps, std::wstring
     if (SUCCEEDED(m.mft->QueryInterface(kIID_ICodecAPI, reinterpret_cast<void**>(&m.api)))) {
         // Rate control and latency settings must be applied before the media types.
         setBool(m.api, kLowLatency, true);
-        setU32(m.api, kRateControl, eAVEncCommonRateControlMode_CBR);
+        // Video cards pad CBR up to the full bitrate and ignore later changes to it; capped VBR does neither.
+        setU32(m.api, kRateControl, m.events ? eAVEncCommonRateControlMode_PeakConstrainedVBR : eAVEncCommonRateControlMode_CBR);
+        if (m.events) setU32(m.api, kMaxBitRate, UINT32(bitrateKbps) * 1000u);
         setU32(m.api, kMeanBitRate, UINT32(bitrateKbps) * 1000u);
         setU32(m.api, kGopSize, UINT32(m.fps) * 60u); // keyframes come on demand; long GOP saves bandwidth
         setU32(m.api, kBFrames, 0);
@@ -415,7 +579,6 @@ bool Encoder::init(int width, int height, int fps, int bitrateKbps, std::wstring
     if (FAILED(hr)) {
         safeRelease(ot);
         err = hrText(L"O codificador H.264 recusou o formato", hr);
-        shutdown();
         return false;
     }
     IMFMediaType* cur = nullptr;
@@ -441,6 +604,7 @@ bool Encoder::init(int width, int height, int fps, int bitrateKbps, std::wstring
 
 bool Encoder::setBitrate(int kbps) {
     if (!p_->api) return false;
+    if (p_->events) setU32(p_->api, kMaxBitRate, UINT32(kbps) * 1000u);
     return SUCCEEDED(setU32(p_->api, kMeanBitRate, UINT32(kbps) * 1000u));
 }
 
@@ -466,14 +630,22 @@ bool Encoder::encode(const uint8_t* bgra, int stride, bool forceKey, std::vector
     sample->SetSampleDuration(dur);
     ++m.frameIndex;
 
+    // On a hardware failure the caller restarts the encoder, which then comes back on the CPU.
+    if (m.events && !m.events->waitInput(Impl::kHwTimeoutMs)) {
+        m.hardwareBroken = true;
+        sample->Release();
+        return false;
+    }
     HRESULT hr = m.mft->ProcessInput(0, sample, 0);
-    if (hr == MF_E_NOTACCEPTING) {
+    if (!m.events && hr == MF_E_NOTACCEPTING) {
         if (!m.drain(out)) { sample->Release(); return false; }
         hr = m.mft->ProcessInput(0, sample, 0);
     }
     sample->Release();
-    if (FAILED(hr)) return false;
-    if (!m.drain(out)) return false;
+    if (FAILED(hr) || (m.events && !m.events->waitOutput(Impl::kHwTimeoutMs)) || !m.drain(out)) {
+        if (m.events) m.hardwareBroken = true;
+        return false;
+    }
 
     bool hasIdr = false, hasSps = false;
     nalTypes(out, hasIdr, hasSps);

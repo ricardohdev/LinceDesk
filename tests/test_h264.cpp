@@ -34,6 +34,10 @@ static double psnr(const std::vector<uint8_t>& a, const std::vector<uint8_t>& b,
     return mse <= 1e-9 ? 99.0 : 10.0 * std::log10(255.0 * 255.0 / mse);
 }
 
+static bool dec_ok(h264::Decoder& d, const std::vector<uint8_t>& au, int w, int h, std::vector<uint8_t>& out, bool& got) {
+    return d.decode(au.data(), au.size(), w, h, out.data(), got);
+}
+
 int main() {
     // Color conversion alone (no codec) must be near-lossless.
     {
@@ -126,6 +130,26 @@ int main() {
 
     // Dynamic bitrate change must be accepted while streaming.
     check(enc.setBitrate(1500), "alterar bitrate durante a transmissao");
+
+    // Video card when present (falls back to the CPU otherwise): same one in, one out contract.
+    {
+        h264::Encoder gpu;
+        h264::Decoder d2;
+        bool ok = gpu.init(w, h, fps, 4000, err, true) && d2.init(gpu.codedWidth(), gpu.codedHeight(), err);
+        std::wprintf(L"      com placa de video permitida: %ls (%ls)\n", gpu.name().c_str(), gpu.hardware() ? L"GPU" : L"CPU");
+        double worst = 99;
+        int n = 0;
+        for (int i = 0; ok && i < 20; ++i) {
+            makeFrame(src, w, h, i);
+            bool key = false, got = false;
+            ok = gpu.encode(src.data(), w * 4, i == 0 || i == 10, au, key) && !au.empty() && (key || (i != 0 && i != 10)) &&
+                 dec_ok(d2, au, w, h, out, got);
+            if (got) { ++n; if (i >= 3) worst = std::min(worst, psnr(src, out, w, h)); }
+            if (i == 12) ok = ok && gpu.setBitrate(2500);
+        }
+        std::printf("      PSNR minimo: %.1f dB\n", worst);
+        check(ok && n == 20 && worst > 28.0, "codificar com placa de video permitida");
+    }
 
     dec.shutdown();
     enc.shutdown();

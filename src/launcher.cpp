@@ -431,6 +431,7 @@ void LauncherWindow::startHost() {
     opt.fps = cfg_.fps;
     opt.clipboard = cfg_.clipboardSync;
     opt.keepAwake = cfg_.keepAwake;
+    opt.gpuEncode = cfg_.gpuEncode;
     std::wstring err;
     if (!server_.start(opt, hwnd_, err)) {
         hostError_ = err;
@@ -493,6 +494,14 @@ void LauncherWindow::toggleKeepAwake() {
     cfg_.save();
     addLog(0, cfg_.keepAwake ? L"Este PC fica acordado enquanto o servidor estiver ativo."
                              : L"Este PC pode dormir quando não houver sessão; dormindo, ele não aceita conexões.", true);
+}
+
+void LauncherWindow::toggleGpuEncode() {
+    cfg_.gpuEncode = !cfg_.gpuEncode;
+    server_.setGpuEncode(cfg_.gpuEncode);
+    cfg_.save();
+    addLog(0, cfg_.gpuEncode ? L"Vídeo codificado pela placa de vídeo, se ela for compatível: menos processador, um pouco mais de atraso."
+                             : L"Vídeo codificado pelo processador.", true);
 }
 
 void LauncherWindow::hostSendFile() {
@@ -756,6 +765,7 @@ void LauncherWindow::showTrayMenu() {
     AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
     AppendMenuW(m, MF_STRING, 2, server_.isRunning() ? L"Parar servidor" : L"Iniciar servidor");
     AppendMenuW(m, MF_STRING | (cfg_.keepAwake ? MF_CHECKED : 0), 4, L"Manter este PC acordado com o servidor ativo");
+    AppendMenuW(m, MF_STRING | (cfg_.gpuEncode ? MF_CHECKED : 0), 5, L"Usar a placa de vídeo para transmitir (menos CPU)");
     AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
     AppendMenuW(m, MF_STRING, 3, L"Sair");
     POINT pt{};
@@ -770,6 +780,7 @@ void LauncherWindow::showTrayMenu() {
         else startHost();
     } else if (cmd == 3) requestExit();
     else if (cmd == 4) toggleKeepAwake();
+    else if (cmd == 5) toggleGpuEncode();
 }
 
 void LauncherWindow::handleTray(WPARAM, LPARAM lParam) {

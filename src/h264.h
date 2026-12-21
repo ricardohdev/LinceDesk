@@ -21,9 +21,12 @@ public:
     Encoder& operator=(const Encoder&) = delete;
 
     // Creates the encoder for a width x height source. Must be called on the thread that encodes.
-    bool init(int width, int height, int fps, int bitrateKbps, std::wstring& err);
+    // allowHardware: use the video card if it passes a short check (correct image, no buffering, fast enough for fps);
+    // otherwise, or after a failure, the CPU.
+    bool init(int width, int height, int fps, int bitrateKbps, std::wstring& err, bool allowHardware = false);
     void shutdown();
     bool ready() const;
+    bool hardware() const;
     int width() const;
     int height() const;
     int codedWidth() const;
@@ -35,6 +38,8 @@ public:
     bool setBitrate(int kbps);
 
 private:
+    bool configure(int width, int height, int fps, int bitrateKbps, std::wstring& err);
+    bool selfTest();
     struct Impl;
     Impl* p_;
 };

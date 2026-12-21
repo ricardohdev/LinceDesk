@@ -39,6 +39,7 @@ struct Config {
     bool rememberClientPassword = false;
     bool clipboardSync = true;
     bool keepAwake = true;
+    bool gpuEncode = false;
     std::string hostPassword;
     std::string lastHost;
     int lastPort = 47890;

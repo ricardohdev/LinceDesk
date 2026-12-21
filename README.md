@@ -49,6 +49,7 @@ Dicas:
 
 - Fechar a janela do host (X) minimiza para a bandeja enquanto o servidor está ativo. Para encerrar de verdade, use o menu da bandeja → **Sair**.
 - Com o servidor ativo, o PC não dorme. Para mudar isso, desmarque **Manter este PC acordado** no menu da bandeja (dormindo, ele não aceita conexões).
+- Se o servidor estiver com o processador ocupado (jogos, por exemplo), marque **Usar a placa de vídeo para transmitir** no menu da bandeja. Alivia o processador, com um pouco mais de atraso. Se a placa não servir, o LinceDesk usa o processador.
 - **Gerar nova** troca a senha na hora, sem reiniciar o servidor.
 - Na janela remota: `F11` alterna tela cheia, **Enviar** (ou arrastar arquivos) transfere arquivos.
 
