@@ -60,7 +60,21 @@ Ferramentas de acesso remoto não assinadas digitalmente são frequentemente sin
 
 - O binário é compilado diretamente deste código público; confira o SHA-256 publicado no release (`LinceDesk.exe.sha256`).
 - Se o seu antivírus bloquear, verifique o hash, relate o falso positivo à Microsoft em <https://www.microsoft.com/en-us/wdsi/filesubmission> ou adicione uma exclusão apenas da pasta do LinceDesk.
-- A solução definitiva é a assinatura Authenticode do executável.
+- A solução definitiva é a assinatura Authenticode do executável (veja a política abaixo).
+
+## Política de assinatura de código
+
+Free code signing provided by [SignPath.io](https://about.signpath.io), certificate by [SignPath Foundation](https://signpath.org).
+
+- **Somente os executáveis compilados pelo GitHub Actions** (`.github/workflows/release.yml`) a partir deste repositório público são enviados para assinatura. O build usa o w64devkit 2.12.1, baixado com hash SHA-256 verificado.
+- **Papéis:**
+  - Autores (committers) e revisores: [Ricardo Ramos](https://github.com/ricardohdev)
+  - Aprovadores de assinatura: [Ricardo Ramos](https://github.com/ricardohdev)
+- Cada pedido de assinatura é aprovado manualmente; nenhum binário de terceiros é assinado.
+
+### Privacidade
+
+O LinceDesk não transfere nenhuma informação para outros sistemas de rede, a não ser quando o usuário solicita: a conexão é feita diretamente entre os dois computadores escolhidos pelo usuário (IP e porta informados por ele) e todo o tráfego da sessão é criptografado de ponta a ponta. Não há telemetria, contas, servidores intermediários nem atualização automática.
 
 ## Desempenho e diagnóstico
 
