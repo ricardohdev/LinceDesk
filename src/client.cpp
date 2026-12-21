@@ -2,6 +2,7 @@
 #include "crypto.h"
 #include "codec.h"
 #include "common.h"
+#include "h264.h"
 #include <algorithm>
 #include <cstring>
 #include <cstdio>
@@ -90,6 +91,7 @@ bool ClientSession::connectTo(const std::string& host, uint16_t port, const std:
         net::ByteWriter w;
         w.str(getComputerNameUtf8());
         w.u32(proto::kVersion);
+        w.u32(h264::decoderAvailable() ? uint32_t(proto::CAP_H264) : 0u);
         if (!channel_.sendMsg(proto::MSG_CLIENT_HELLO, w.vec())) return fail(L"Falha ao enviar o hello.");
     }
 
@@ -221,6 +223,7 @@ void ClientSession::rxLoop() {
             lastStat = now;
         }
     }
+    if (decoder_) decoder_->shutdown(); // Media Foundation objects are released on the thread that created them
     if (closing_.load()) reason.clear();
     else if (reason.empty()) reason = L"Conexão encerrada.";
     finishFromRx(reason, !closing_.load());
@@ -234,6 +237,17 @@ void ClientSession::handleMessage(uint16_t type, std::vector<uint8_t>& payload, 
             if (!ok) {
                 keepGoing = false;
                 closeReason_ = L"Erro ao decodificar a imagem recebida.";
+                return;
+            }
+            ++statFrames_;
+            statBytes_ += payload.size();
+            if (cb_.onFrame) cb_.onFrame();
+            return;
+        }
+        case proto::MSG_VIDEO_H264: {
+            if (!applyH264(payload)) {
+                keepGoing = false;
+                if (closeReason_.empty()) closeReason_ = L"Erro ao decodificar o vídeo H.264 recebido.";
                 return;
             }
             ++statFrames_;
@@ -397,6 +411,11 @@ bool ClientSession::applyFrame(std::vector<uint8_t>& payload) {
         }
     }
     if (r.remaining() != 0) return false;
+    publishFrame(target);
+    return true;
+}
+
+void ClientSession::publishFrame(int target) {
     // Publish an immutable snapshot. The UI copies the shared_ptr under a very short lock and never blocks the receiver.
     auto snap = std::make_shared<std::vector<uint8_t>>(*rxFrame_);
     {
@@ -407,6 +426,64 @@ bool ClientSession::applyFrame(std::vector<uint8_t>& payload) {
         presentTarget_ = target;
     }
     frameTarget_ = target;
+}
+
+void ClientSession::requestKeyframe() {
+    if (keyRequested_) return;
+    keyRequested_ = true;
+    channel_.sendMsg(proto::MSG_REQUEST_KEYFRAME, nullptr, 0);
+}
+
+bool ClientSession::applyH264(std::vector<uint8_t>& payload) {
+    net::ByteReader r(payload);
+    uint32_t frameId = 0, w = 0, h = 0, cw = 0, ch = 0;
+    uint16_t target = 0;
+    uint8_t flags = 0, reserved = 0;
+    if (!r.u32(frameId) || !r.u32(w) || !r.u32(h) || !r.u32(cw) || !r.u32(ch) || !r.u16(target) || !r.u8(flags) || !r.u8(reserved)) return false;
+    if (w == 0 || h == 0 || w > 16384 || h > 16384 || uint64_t(w) * h > 40000000ull) return false;
+    if (cw < w || ch < h || cw > w + 64 || ch > h + 64) return false;
+    {
+        // Acknowledge on receipt, before decoding: the server measures network delay, not our decode time.
+        net::ByteWriter aw;
+        aw.u32(frameId);
+        channel_.sendMsg(proto::MSG_FRAME_ACK, aw.vec());
+    }
+    size_t len = r.remaining();
+    const uint8_t* au = nullptr;
+    if (len == 0 || !r.view(au, len)) return false;
+    const bool key = (flags & proto::H264_KEY) != 0;
+
+    if (!decoder_) decoder_ = std::make_unique<h264::Decoder>();
+    if (!decoder_->ready() || decoder_->codedWidth() != int(cw) || decoder_->codedHeight() != int(ch)) {
+        std::wstring err;
+        if (!decoder_->init(int(cw), int(ch), err)) {
+            closeReason_ = L"Falha ao iniciar o decodificador H.264: " + err;
+            return false;
+        }
+        decoderNeedsKey_ = true;
+    }
+    if (decoderNeedsKey_ && !key) {
+        requestKeyframe(); // P-frames are useless until the decoder has seen an IDR
+        return true;
+    }
+    if (!rxFrame_ || rxW_ != int(w) || rxH_ != int(h)) {
+        rxFrame_ = std::make_shared<std::vector<uint8_t>>(size_t(w) * h * 4, 0);
+        rxW_ = int(w);
+        rxH_ = int(h);
+    }
+    bool got = false;
+    if (!decoder_->decode(au, len, int(w), int(h), rxFrame_->data(), got)) {
+        // Recover instead of dropping the session: restart the decoder and ask for a fresh keyframe.
+        decoder_->shutdown();
+        decoderNeedsKey_ = true;
+        requestKeyframe();
+        return true;
+    }
+    if (key) {
+        decoderNeedsKey_ = false;
+        keyRequested_ = false;
+    }
+    if (got) publishFrame(target);
     return true;
 }
 

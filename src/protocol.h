@@ -43,6 +43,19 @@ enum MsgType : uint16_t {
     MSG_SAS = 14,           // C->S : Ctrl+Alt+Del
     MSG_DISCONNECT = 15,    // both
     MSG_NOTIFY = 16,        // S->C : toast text
+    MSG_VIDEO_H264 = 17,    // S->C : u32 frameId, u32 w, u32 h, u32 codedW, u32 codedH, u16 target, u8 flags, u8 0, Annex-B access unit
+    MSG_FRAME_ACK = 18,     // C->S : u32 frameId (sent on receipt; drives congestion control)
+    MSG_REQUEST_KEYFRAME = 19, // C->S : decoder (re)started and needs an IDR frame
+};
+
+// Capabilities appended by the client to MSG_CLIENT_HELLO (u32 after the version). Older servers ignore them.
+enum ClientCaps : uint32_t {
+    CAP_H264 = 1,
+};
+
+// Flags of MSG_VIDEO_H264.
+enum H264FrameFlags : uint8_t {
+    H264_KEY = 1,
 };
 
 enum MouseAction : uint8_t {
@@ -79,6 +92,7 @@ enum FrameFlags : uint8_t {
 enum SessionFlags : uint32_t {
     SF_CLIPBOARD = 1,
     SF_FILES = 2,
+    SF_H264 = 4,
 };
 
 } // namespace proto

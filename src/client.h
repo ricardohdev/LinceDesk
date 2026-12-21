@@ -12,6 +12,8 @@
 #include <vector>
 #include <memory>
 
+namespace h264 { class Decoder; }
+
 struct ClientTarget {
     std::wstring label;
     RECT rect{};
@@ -72,6 +74,9 @@ private:
     void senderLoop();
     void handleMessage(uint16_t type, std::vector<uint8_t>& payload, bool& keepGoing);
     bool applyFrame(std::vector<uint8_t>& payload);
+    bool applyH264(std::vector<uint8_t>& payload);
+    void publishFrame(int target);
+    void requestKeyframe();
     std::wstring closeReason_;
     void sendPingIfDue(bool force = false);
     void sendTransferEvent(const ClientTransferEvent& ev);
@@ -97,6 +102,9 @@ private:
     int fw_ = 0, fh_ = 0;
     int presentTarget_ = 0;
     std::vector<uint8_t> tileBuf_;
+    std::unique_ptr<h264::Decoder> decoder_; // rx thread only
+    bool decoderNeedsKey_ = true;
+    bool keyRequested_ = false;
     std::atomic<int> frameTarget_{0};
 
     // Stats.

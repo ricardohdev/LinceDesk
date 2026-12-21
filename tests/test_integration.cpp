@@ -141,6 +141,19 @@ int main() {
     printf("      frame %dx%d, frames=%d, fps=%.1f, rtt=%d ms, clientAlive=%d\n", fw, fh, frames.load(), client->fps(), client->latencyMs(), (int)client->isAlive());
     for (auto& ev : eventsSnapshot()) printf("      [srv ev type=%d level=%d] %ls | %ls\n", (int)ev.type, ev.level, ev.text.c_str(), ev.detail.c_str());
     expect(fs && fw > 0 && fh > 0, "frame buffer dimensions valid");
+    {
+        // The picture must really be decoded (H.264 path), not just counted: a real desktop is never all black.
+        std::shared_ptr<const std::vector<uint8_t>> snap;
+        int sw = 0, sh = 0, st = 0;
+        size_t lit = 0;
+        if (client->snapshotFrame(snap, sw, sh, st) && snap) {
+            for (size_t i = 0; i + 3 < snap->size(); i += 4 * 97) {
+                if ((*snap)[i] > 16 || (*snap)[i + 1] > 16 || (*snap)[i + 2] > 16) ++lit;
+            }
+        }
+        printf("      pixels amostrados com conteudo: %zu\n", lit);
+        expect(lit > 100, "decoded picture has real content");
+    }
 
     expect(waitFor([&] { return server.hasClient(); }, 1000), "server reports active client");
     printf("      server sees client='%ls' ip='%ls'\n", server.clientName().c_str(), server.clientIp().c_str());

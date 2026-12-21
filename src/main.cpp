@@ -6,7 +6,25 @@
 #include <commctrl.h>
 #include <memory>
 
+// Windows 11 throttles minimized/occluded processes: EcoQoS lowers CPU speed and timeBeginPeriod(1) is ignored,
+// which collapses capture/frame pacing when the LinceDesk window is minimized. Opt out of both.
+static void disablePowerThrottling() {
+    struct ThrottlingState { ULONG Version; ULONG ControlMask; ULONG StateMask; };
+    const ULONG kExecutionSpeed = 0x1, kIgnoreTimerResolution = 0x4;
+    const int kProcessPowerThrottling = 4; // PROCESS_INFORMATION_CLASS::ProcessPowerThrottling
+    typedef BOOL (WINAPI *SetProcessInformationFn)(HANDLE, int, LPVOID, DWORD);
+    auto fn = reinterpret_cast<SetProcessInformationFn>(reinterpret_cast<void*>(
+        GetProcAddress(GetModuleHandleW(L"kernel32.dll"), "SetProcessInformation")));
+    if (!fn) return;
+    ThrottlingState st{ 1, kExecutionSpeed | kIgnoreTimerResolution, 0 };
+    if (!fn(GetCurrentProcess(), kProcessPowerThrottling, &st, sizeof(st))) {
+        st.ControlMask = kExecutionSpeed; // older Windows 10 builds reject the timer flag
+        fn(GetCurrentProcess(), kProcessPowerThrottling, &st, sizeof(st));
+    }
+}
+
 int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int) {
+    disablePowerThrottling();
     theme::enableDpiAwareness();
     net::init();
 

@@ -1,0 +1,117 @@
+// Round-trip test for the Media Foundation H.264 encoder/decoder used by LinceDesk.
+#include "../src/h264.h"
+#include <windows.h>
+#include <cmath>
+#include <cstdio>
+#include <vector>
+
+static int failures = 0;
+static void check(bool ok, const char* what) {
+    std::printf("[%s] %s\n", ok ? "OK" : "FALHOU", what);
+    if (!ok) ++failures;
+}
+
+// Desktop-like synthetic frame: flat background, colored "windows", fine text-like stripes, moving box.
+static void makeFrame(std::vector<uint8_t>& f, int w, int h, int t) {
+    for (int y = 0; y < h; ++y) {
+        for (int x = 0; x < w; ++x) {
+            uint8_t* p = &f[(size_t(y) * w + x) * 4];
+            int b = 230, g = 230, r = 230;
+            if (x > 100 && x < 700 && y > 80 && y < 500) { b = 255; g = 255; r = 255; if (((y / 3) % 4 == 0) && ((x / 5) % 3 != 0)) { b = g = r = 30; } }
+            if (x > 750 && y > 200 && y < 700) { b = 180; g = 120; r = 40; }
+            int bx = 200 + t * 12, by = 550;
+            if (x >= bx && x < bx + 120 && y >= by && y < by + 120) { b = 40; g = 40; r = 220; }
+            p[0] = uint8_t(b); p[1] = uint8_t(g); p[2] = uint8_t(r); p[3] = 255;
+        }
+    }
+}
+
+static double psnr(const std::vector<uint8_t>& a, const std::vector<uint8_t>& b, int w, int h) {
+    double se = 0;
+    for (size_t i = 0; i < size_t(w) * h; ++i)
+        for (int c = 0; c < 3; ++c) { double d = double(a[i * 4 + c]) - double(b[i * 4 + c]); se += d * d; }
+    double mse = se / (double(w) * h * 3);
+    return mse <= 1e-9 ? 99.0 : 10.0 * std::log10(255.0 * 255.0 / mse);
+}
+
+int main() {
+    // Color conversion alone (no codec) must be near-lossless.
+    {
+        const int w = 64, h = 48;
+        std::vector<uint8_t> src(size_t(w) * h * 4), back(size_t(w) * h * 4);
+        makeFrame(src, w, h, 0);
+        for (int y = 0; y < h; ++y) for (int x = 0; x < w; ++x) { uint8_t* p = &src[(size_t(y) * w + x) * 4]; p[0] = uint8_t(x * 4); p[1] = uint8_t(y * 5); p[2] = 128; }
+        std::vector<uint8_t> yuv(size_t(w) * h * 3 / 2);
+        h264::bgraToNv12(src.data(), w * 4, w, h, yuv.data(), w, yuv.data() + size_t(w) * h, w, w, h);
+        h264::nv12ToBgra(yuv.data(), w, yuv.data() + size_t(w) * h, w, w, h, back.data(), w * 4);
+        double p = psnr(src, back, w, h);
+        std::printf("      PSNR conversao de cor: %.1f dB\n", p);
+        check(p > 30.0, "conversao BGRA <-> NV12");
+    }
+
+    check(h264::decoderAvailable(), "decodificador H.264 disponivel");
+
+    const int w = 1366, h = 768, fps = 30, frames = 30;
+    h264::Encoder enc;
+    std::wstring err;
+    bool encOk = enc.init(w, h, fps, 4000, err);
+    if (!encOk) std::wprintf(L"      erro: %ls\n", err.c_str());
+    else std::wprintf(L"      codificador: %ls (codificado %dx%d)\n", enc.name().c_str(), enc.codedWidth(), enc.codedHeight());
+    check(encOk, "inicializar codificador (1366x768, nao multiplo de 16)");
+    if (!encOk) return 1;
+
+    h264::Decoder dec;
+    bool decOk = dec.init(enc.codedWidth(), enc.codedHeight(), err);
+    if (!decOk) std::wprintf(L"      erro: %ls\n", err.c_str());
+    check(decOk, "inicializar decodificador");
+    if (!decOk) return 1;
+
+    std::vector<uint8_t> src(size_t(w) * h * 4), out(size_t(w) * h * 4), au;
+    size_t totalBytes = 0;
+    int decoded = 0, keyCount = 0;
+    double lastPsnr = 0, minPsnr = 99;
+    LARGE_INTEGER fq, t0, t1;
+    QueryPerformanceFrequency(&fq);
+    double encMs = 0, decMs = 0;
+    for (int i = 0; i < frames; ++i) {
+        makeFrame(src, w, h, i);
+        bool key = false;
+        QueryPerformanceCounter(&t0);
+        bool ok = enc.encode(src.data(), w * 4, i == 0 || i == 20, au, key);
+        QueryPerformanceCounter(&t1);
+        encMs += double(t1.QuadPart - t0.QuadPart) * 1000.0 / double(fq.QuadPart);
+        if (!ok) { check(false, "codificar quadro"); return 1; }
+        if (key) ++keyCount;
+        totalBytes += au.size();
+        if (au.empty()) continue;
+        bool got = false;
+        QueryPerformanceCounter(&t0);
+        ok = dec.decode(au.data(), au.size(), w, h, out.data(), got);
+        QueryPerformanceCounter(&t1);
+        decMs += double(t1.QuadPart - t0.QuadPart) * 1000.0 / double(fq.QuadPart);
+        if (!ok) { check(false, "decodificar quadro"); return 1; }
+        if (got) {
+            ++decoded;
+            lastPsnr = psnr(src, out, w, h);
+            if (i >= 3) minPsnr = std::min(minPsnr, lastPsnr);
+        }
+    }
+    std::printf("      quadros decodificados: %d de %d | keyframes: %d\n", decoded, frames, keyCount);
+    std::printf("      tamanho medio: %.1f KB/quadro (%.2f Mbps a %d fps)\n", double(totalBytes) / frames / 1024.0,
+                double(totalBytes) * 8.0 / frames * fps / 1e6, fps);
+    std::printf("      tempo medio: codificar %.1f ms | decodificar %.1f ms\n", encMs / frames, decMs / std::max(1, decoded));
+    std::printf("      PSNR ultimo quadro: %.1f dB | minimo apos aquecimento: %.1f dB\n", lastPsnr, minPsnr);
+    check(decoded >= frames - 1, "baixa latencia: um quadro entra, um quadro sai");
+    check(keyCount >= 2, "keyframe forcado sob demanda");
+    check(minPsnr > 28.0, "qualidade da imagem decodificada (PSNR > 28 dB)");
+    double raw = double(w) * h * 4;
+    check(double(totalBytes) / frames < raw / 20.0, "compressao mais de 20x menor que o bruto");
+
+    // Dynamic bitrate change must be accepted while streaming.
+    check(enc.setBitrate(1500), "alterar bitrate durante a transmissao");
+
+    dec.shutdown();
+    enc.shutdown();
+    std::printf(failures ? "\nH264 FALHOU\n" : "\nH264 OK\n");
+    return failures ? 1 : 0;
+}

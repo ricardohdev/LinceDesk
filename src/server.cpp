@@ -4,6 +4,7 @@
 #include "codec.h"
 #include "input.h"
 #include "common.h"
+#include "h264.h"
 #include <algorithm>
 #include <deque>
 #include <unordered_map>
@@ -73,9 +74,9 @@ struct PressedKey {
 class Session : public std::enable_shared_from_this<Session> {
 public:
     Session(Server* server, SOCKET sock, std::string ip, std::string clientName,
-            const net::HandshakeKeys& hk, std::vector<CaptureTarget> targets, int initialTarget, int fps)
+            const net::HandshakeKeys& hk, std::vector<CaptureTarget> targets, int initialTarget, int fps, uint32_t clientCaps)
         : server_(server), sock_(sock), clientIp_(std::move(ip)), clientName_(std::move(clientName)),
-          targets_(std::move(targets)), fps_(std::clamp(fps, 5, 60)), targetIndex_(initialTarget), startMs_(net::nowMs()) {
+          targets_(std::move(targets)), fps_(std::clamp(fps, 5, 60)), targetIndex_(initialTarget), clientCaps_(clientCaps), startMs_(net::nowMs()) {
         if (targets_.empty()) targets_.push_back(CaptureTarget{ 0, { 0, 0, 1, 1 }, L"Tela" });
         int clampedTarget = std::clamp(targetIndex_.load(), 0, int(targets_.size()) - 1);
         targetIndex_ = clampedTarget;
@@ -193,7 +194,9 @@ private:
         }
         w.u16(uint16_t(targetIndex_.load()));
         w.u16(uint16_t(fps_));
-        w.u32(proto::SF_CLIPBOARD | proto::SF_FILES);
+        uint32_t flags = proto::SF_CLIPBOARD | proto::SF_FILES;
+        if (clientCaps_ & proto::CAP_H264) flags |= proto::SF_H264;
+        w.u32(flags);
         w.u16(uint16_t(proto::kTileSize));
         return channel_.sendMsg(proto::MSG_SESSION_INFO, w.vec());
     }
@@ -308,6 +311,15 @@ private:
                 }
                 return true;
             }
+            case proto::MSG_FRAME_ACK: {
+                uint32_t id = 0;
+                if (!r.u32(id)) return false;
+                onFrameAck(id);
+                return true;
+            }
+            case proto::MSG_REQUEST_KEYFRAME:
+                forceFull_ = true;
+                return true;
             case proto::MSG_SAS:
                 input::sendSas();
                 log(0, L"Ctrl+Alt+Del solicitado pelo cliente.");
@@ -540,6 +552,22 @@ private:
         std::vector<uint8_t> data;
     };
 
+    // Called on the rx thread when the client confirms receipt of an H.264 frame (TCP keeps acks in order).
+    void onFrameAck(uint32_t id) {
+        uint64_t now = net::nowUs();
+        std::lock_guard<std::mutex> lk(ackMx_);
+        while (!unacked_.empty()) {
+            SentFrame f = unacked_.front();
+            if (int32_t(f.id - id) > 0) break;
+            unacked_.pop_front();
+            if (f.id == id) {
+                ackDelaySumUs_ += now - f.sentUs;
+                ++ackCount_;
+                break;
+            }
+        }
+    }
+
     void captureLoop() {
         ScreenCapturer cap;
         const int TS = proto::kTileSize;
@@ -586,6 +614,131 @@ private:
             }
         };
 
+        // ---------------- H.264 with congestion-controlled bitrate ----------------
+        const bool clientH264 = (clientCaps_ & proto::CAP_H264) != 0;
+        h264::Encoder enc;
+        bool h264Active = false, h264Failed = false, haveEncoded = false;
+        int bitrateKbps = 0;
+        const int minKbps = 400;
+        int maxKbps = 8000;
+        uint64_t lastFrameHash = 0, lastEncodeUs = 0;
+        int refinesLeft = 0;
+        uint32_t h264FrameId = 0;
+        std::vector<uint8_t> au;
+        uint64_t ctlWindowStartUs = net::nowUs(), ctlBytes = 0, lastDecreaseUs = 0;
+        uint64_t baseDelayUs = UINT64_MAX, baseResetUs = net::nowUs();
+
+        auto setupEncoder = [&](int w, int h) -> bool {
+            double px = double(w) * double(h);
+            maxKbps = std::clamp(int(px * fps_ * 0.2 / 1000.0), 4000, 30000);
+            if (bitrateKbps == 0) bitrateKbps = std::min(maxKbps, 3000);
+            bitrateKbps = std::clamp(bitrateKbps, minKbps, maxKbps);
+            std::wstring err;
+            if (!enc.init(w, h, fps_, bitrateKbps, err)) {
+                log(2, L"H.264 indisponível neste computador (" + err + L"); usando o modo compatível (LZ4).");
+                h264Failed = true;
+                h264Active = false;
+                forceFull_ = true;
+                return false;
+            }
+            haveEncoded = false;
+            log(0, L"Vídeo: H.264 via " + enc.name() + L" (" + std::to_wstring(w) + L"x" + std::to_wstring(h) +
+                   L", " + std::to_wstring(bitrateKbps) + L" kbps iniciais, ajuste automático até " + std::to_wstring(maxKbps) + L" kbps).");
+            return true;
+        };
+
+        // Returns false only when the connection failed.
+        auto sendH264 = [&](const uint8_t* src, int w, int h, int tgt, bool key) -> bool {
+            if (!enc.ready() || enc.width() != w || enc.height() != h) {
+                if (!setupEncoder(w, h)) return true;
+                key = true;
+            }
+            bool isKey = false;
+            if (!enc.encode(src, w * 4, key, au, isKey)) {
+                log(2, L"Falha no codificador H.264; reiniciando o codificador.");
+                enc.shutdown();
+                forceFull_ = true;
+                return true;
+            }
+            if (au.empty()) return true;
+            net::ByteWriter fw;
+            fw.reserve(au.size() + 32);
+            uint32_t id = h264FrameId++;
+            fw.u32(id);
+            fw.u32(uint32_t(w)); fw.u32(uint32_t(h));
+            fw.u32(uint32_t(enc.codedWidth())); fw.u32(uint32_t(enc.codedHeight()));
+            fw.u16(uint16_t(tgt));
+            fw.u8(isKey ? proto::H264_KEY : 0);
+            fw.u8(0);
+            fw.bytes(au.data(), au.size());
+            {
+                std::lock_guard<std::mutex> lk(ackMx_);
+                unacked_.push_back(SentFrame{ id, net::nowUs() });
+            }
+            if (!channel_.sendMsg(proto::MSG_VIDEO_H264, fw.vec())) {
+                log(3, L"Falha ao enviar quadro de vídeo ao cliente; encerrando sessão.");
+                alive_ = false;
+                ::shutdown(sock_, SD_BOTH);
+                return false;
+            }
+            ctlBytes += fw.size();
+            if (profile) { profBytes += fw.size(); ++profTiles; }
+            lastEncodeUs = net::nowUs();
+            return true;
+        };
+
+        // True while the network has not drained the frames already sent: skip capturing instead of queueing.
+        auto videoCongested = [&](uint64_t now) -> bool {
+            std::lock_guard<std::mutex> lk(ackMx_);
+            if (unacked_.empty()) return false;
+            uint64_t age = now - unacked_.front().sentUs;
+            if (age > 5000000) { unacked_.clear(); return false; } // never stall forever
+            uint64_t base = baseDelayUs == UINT64_MAX ? 100000 : baseDelayUs;
+            uint64_t limit = std::max<uint64_t>(150000, base * 2 + 60000);
+            return unacked_.size() >= size_t(std::max(2, fps_ / 3)) || age > limit;
+        };
+
+        // Every 500 ms: lower the bitrate when queueing delay grows, raise it slowly when the link has room.
+        auto adjustBitrate = [&](uint64_t now) {
+            uint64_t sumUs = 0, oldestAge = 0;
+            uint32_t cnt = 0;
+            {
+                std::lock_guard<std::mutex> lk(ackMx_);
+                sumUs = ackDelaySumUs_; cnt = ackCount_;
+                ackDelaySumUs_ = 0; ackCount_ = 0;
+                if (!unacked_.empty()) oldestAge = now - unacked_.front().sentUs;
+            }
+            double secs = double(now - ctlWindowStartUs) / 1e6;
+            double sentKbps = secs > 0 ? double(ctlBytes) * 8.0 / 1000.0 / secs : 0.0;
+            uint64_t avg = cnt ? sumUs / cnt : oldestAge;
+            if (cnt) {
+                if (avg < baseDelayUs) baseDelayUs = avg;
+                if (now - baseResetUs > 10000000) { baseDelayUs = avg; baseResetUs = now; } // let the baseline follow route changes
+            }
+            uint64_t base = baseDelayUs == UINT64_MAX ? avg : baseDelayUs;
+            uint64_t queueUs = avg > base ? avg - base : 0;
+            int next = bitrateKbps;
+            if (queueUs > 150000 || oldestAge > 400000 || avg > 300000) {
+                next = int(bitrateKbps * 0.7);
+                lastDecreaseUs = now;
+            } else if (queueUs < 50000 && oldestAge < 200000 && sentKbps > bitrateKbps * 0.5 && now - lastDecreaseUs > 3000000) {
+                next = int(bitrateKbps * 1.15) + 50;
+            }
+            next = std::clamp(next, minKbps, maxKbps);
+            if (next != bitrateKbps) {
+                bitrateKbps = next;
+                enc.setBitrate(bitrateKbps);
+            }
+            if (profile) {
+                wchar_t buf[200];
+                swprintf(buf, 200, L"[rede] bitrate %d kbps | enviado %.0f kbps | atraso %.0f ms (base %.0f) | fila %.0f ms",
+                         bitrateKbps, sentKbps, double(avg) / 1000.0, double(base) / 1000.0, double(queueUs) / 1000.0);
+                appendLogFile(buf);
+            }
+            ctlBytes = 0;
+            ctlWindowStartUs = now;
+        };
+
         while (alive_) {
             bool fileActivity = pumpOutgoing(size_t(proto::kFileChunk) * 6);
             bool queuePending = hasPendingOutgoing();
@@ -595,6 +748,12 @@ private:
             if (target < 0 || target >= int(targets_.size())) target = 0;
             bool switchTarget = (target != appliedTarget);
             bool wantNow = switchTarget || forceFull_.load() || nowUs >= nextFrameUs;
+            bool gated = false;
+            if (h264Active && wantNow && !switchTarget && !forceFull_.load() && videoCongested(nowUs)) {
+                wantNow = false;
+                gated = true;
+            }
+            if (h264Active && enc.ready() && nowUs - ctlWindowStartUs >= 500000) adjustBitrate(nowUs);
 
             if (switchTarget) {
                 std::wstring err;
@@ -610,6 +769,9 @@ private:
                 prevHash.assign(size_t(tileCols) * tileRows, 0);
                 appliedTarget = target;
                 forceFull_ = true;
+                haveEncoded = false;
+                h264Active = clientH264 && !h264Failed;
+                if (h264Active) setupEncoder(w, h);
                 if (cap.backendInfo() != lastBackend) {
                     lastBackend = cap.backendInfo();
                     log(0, L"Captura de tela (" + targets_[target].label + L"): " + lastBackend);
@@ -626,6 +788,14 @@ private:
                 }
                 if (gr == ScreenCapturer::GrabResult::Unchanged) {
                     // DXGI reported no new desktop image (static screen or cursor-only update).
+                    if (h264Active && haveEncoded) {
+                        // Keyframe requests and quality refinement still need the last image.
+                        bool key = forceFull_.exchange(false);
+                        if (key || (refinesLeft > 0 && net::nowUs() - lastEncodeUs >= 120000)) {
+                            if (!sendH264(cap.data(), cap.width(), cap.height(), target, key)) break;
+                            if (!key) --refinesLeft;
+                        }
+                    }
                     uint64_t doneUs = net::nowUs();
                     nextFrameUs += frameIntervalUs;
                     if (nextFrameUs <= doneUs + 1) nextFrameUs = doneUs + 1;
@@ -633,6 +803,42 @@ private:
                 } else if (gr == ScreenCapturer::GrabResult::Failed) {
                     if (capFailCount++ < 3) log(2, L"Falha temporária ao ler a tela (desktop bloqueado ou em transição?).");
                     nextFrameUs = net::nowUs() + 250000;
+                } else if (h264Active) {
+                    capFailCount = 0;
+                    int w = cap.width(), h = cap.height();
+                    const uint8_t* cur = cap.data();
+                    bool key = forceFull_.exchange(false) || switchTarget;
+                    uint64_t pH0 = profile ? net::nowUs() : 0;
+                    uint64_t hsh = hashTile(cur, w * 4, w, h);
+                    uint64_t pS0 = profile ? net::nowUs() : 0;
+                    if (profile) profHash += pS0 - pH0;
+                    if (key || !haveEncoded || hsh != lastFrameHash) {
+                        if (!sendH264(cur, w, h, target, key)) break;
+                        lastFrameHash = hsh;
+                        haveEncoded = true;
+                        refinesLeft = 4; // a few extra frames once motion stops sharpen the static image
+                    } else if (refinesLeft > 0 && net::nowUs() - lastEncodeUs >= 120000) {
+                        if (!sendH264(cur, w, h, target, false)) break;
+                        --refinesLeft;
+                    }
+                    if (profile) {
+                        profSend += net::nowUs() - pS0;
+                        ++profFrames;
+                        uint64_t nowU = net::nowUs();
+                        if (nowU - profStart >= 2000000) {
+                            double secs = double(nowU - profStart) / 1e6;
+                            wchar_t buf[320];
+                            swprintf(buf, 320, L"[perfil] H.264 %.1f fps | captura %.1f ms | hash %.1f ms | codificar+enviar %.1f ms | quadros enviados %.0f | %.2f MB/s | %d kbps",
+                                     double(profFrames) / secs, double(profGrab) / double(profFrames) / 1000.0,
+                                     double(profHash) / double(profFrames) / 1000.0, double(profSend) / double(profFrames) / 1000.0,
+                                     double(profTiles), double(profBytes) / secs / 1e6, bitrateKbps);
+                            appendLogFile(buf);
+                            profStart = nowU; profGrab = profHash = profSend = profTiles = profBytes = profFrames = 0;
+                        }
+                    }
+                    uint64_t doneUs = net::nowUs();
+                    nextFrameUs += frameIntervalUs;
+                    if (nextFrameUs <= doneUs + 1) nextFrameUs = doneUs + 1;
                 } else {
                     capFailCount = 0;
                     int w = cap.width(), h = cap.height();
@@ -761,7 +967,7 @@ private:
 
             if (fileActivity) {
                 Sleep(1);
-            } else if (queuePending) {
+            } else if (queuePending || gated) {
                 Sleep(2);
             } else {
                 int64_t waitUs = int64_t(nextFrameUs) - int64_t(net::nowUs());
@@ -797,7 +1003,15 @@ private:
     std::atomic<int> targetIndex_;
     std::atomic<bool> forceFull_{true};
     std::atomic<int> rttMs_{-1};
+    uint32_t clientCaps_ = 0;
     uint64_t startMs_;
+
+    // H.264 congestion control: frames sent and not yet acknowledged by the client.
+    struct SentFrame { uint32_t id; uint64_t sentUs; };
+    std::mutex ackMx_;
+    std::deque<SentFrame> unacked_;
+    uint64_t ackDelaySumUs_ = 0;
+    uint32_t ackCount_ = 0;
     std::thread captureThread_;
     mutable std::mutex reasonMx_;
     std::wstring stopReason_;
@@ -1044,10 +1258,12 @@ void Server::handleConnection(SOCKET sock, sockaddr_in addr) {
     std::vector<uint8_t> payload;
     if (!ch.recvMsg(msgType, payload) || msgType != proto::MSG_CLIENT_HELLO) { closeNow(); return; }
     std::string nameUtf8;
+    uint32_t clientCaps = 0;
     {
         net::ByteReader r(payload);
         uint32_t ver = 0;
         if (!r.str(nameUtf8, 128) || !r.u32(ver)) nameUtf8 = "Cliente";
+        else if (!r.u32(clientCaps)) clientCaps = 0; // clients before 1.0.0-beta4 send no capabilities
     }
     std::string clientName = nameUtf8.empty() ? "Cliente" : nameUtf8;
 
@@ -1074,7 +1290,7 @@ void Server::handleConnection(SOCKET sock, sockaddr_in addr) {
         targets = targets_;
         initialTarget = initialTarget_;
     }
-    auto session = std::make_shared<Session>(this, sock, ip, clientName, hk, targets, initialTarget, opt_.fps);
+    auto session = std::make_shared<Session>(this, sock, ip, clientName, hk, targets, initialTarget, opt_.fps, clientCaps);
     {
         std::lock_guard<std::mutex> lk(activeMx_);
         active_ = session;
