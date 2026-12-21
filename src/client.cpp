@@ -1,0 +1,578 @@
+#include "client.h"
+#include "crypto.h"
+#include "codec.h"
+#include "common.h"
+#include <algorithm>
+#include <cstring>
+#include <cstdio>
+
+namespace {
+
+std::wstring baseNameClient(const std::wstring& path) {
+    size_t p = path.find_last_of(L"\\/");
+    return p == std::wstring::npos ? path : path.substr(p + 1);
+}
+
+std::wstring makeUniquePathClient(const std::wstring& dir, const std::wstring& fileName) {
+    std::wstring stem = fileName, ext;
+    size_t dot = fileName.find_last_of(L'.');
+    if (dot != std::wstring::npos && dot > 0) {
+        stem = fileName.substr(0, dot);
+        ext = fileName.substr(dot);
+    }
+    std::wstring candidate = dir + L"\\" + fileName;
+    for (int i = 1; i < 10000; ++i) {
+        if (GetFileAttributesW(candidate.c_str()) == INVALID_FILE_ATTRIBUTES &&
+            GetFileAttributesW((candidate + L".part").c_str()) == INVALID_FILE_ATTRIBUTES) return candidate;
+        candidate = dir + L"\\" + stem + L" (" + std::to_wstring(i) + L")" + ext;
+    }
+    return dir + L"\\" + std::to_wstring(GetTickCount64()) + L"_" + fileName;
+}
+
+void w16(uint8_t* p, uint16_t v) { p[0] = uint8_t(v); p[1] = uint8_t(v >> 8); }
+void w32(uint8_t* p, uint32_t v) { for (int i = 0; i < 4; ++i) p[i] = uint8_t(v >> (i * 8)); }
+
+} // namespace
+
+ClientSession::ClientSession() = default;
+
+ClientSession::~ClientSession() {
+    close();
+}
+
+bool ClientSession::connectTo(const std::string& host, uint16_t port, const std::string& password,
+                              ClientSessionInfo& infoOut, std::wstring& err, int timeoutMs) {
+    if (sock_ != INVALID_SOCKET) { err = L"Sessão já conectada."; return false; }
+    auto fail = [&](const std::wstring& msg) -> bool {
+        err = msg;
+        if (sock_ != INVALID_SOCKET) net::closeSocket(sock_);
+        return false;
+    };
+    SOCKET s = net::tcpConnect(host, port, timeoutMs, err);
+    if (s == INVALID_SOCKET) return false;
+    sock_ = s;
+    net::setNoDelay(sock_, true);
+    net::enableKeepAlive(sock_, 10000, 2000);
+    net::setTimeouts(sock_, 10000, 10000);
+
+    uint8_t cnonce[32];
+    if (!crypto::randomBytes(cnonce, sizeof(cnonce))) return fail(L"Falha ao gerar números aleatórios.");
+    uint8_t chello[proto::kCHelloSize] = {};
+    w32(chello, proto::kMagic);
+    w16(chello + 4, proto::kVersion);
+    w16(chello + 6, 0);
+    memcpy(chello + 8, cnonce, 32);
+    if (!net::sendAll(sock_, chello, sizeof(chello))) return fail(L"Falha de rede ao iniciar a conexão.");
+
+    uint8_t sheader[proto::kSHeaderSize];
+    if (!net::recvAll(sock_, sheader, sizeof(sheader))) return fail(L"O servidor não respondeu ao handshake.");
+    uint32_t magic = uint32_t(sheader[0]) | (uint32_t(sheader[1]) << 8) | (uint32_t(sheader[2]) << 16) | (uint32_t(sheader[3]) << 24);
+    uint16_t version = uint16_t(sheader[4]) | (uint16_t(sheader[5]) << 8);
+    uint16_t status = uint16_t(sheader[6]) | (uint16_t(sheader[7]) << 8);
+    if (magic != proto::kMagic || version != proto::kVersion) return fail(L"O computador remoto usa uma versão incompatível do LinceDesk.");
+    if (status == proto::HS_BUSY) return fail(L"O computador remoto já está em uma sessão ativa. Tente novamente em instantes.");
+    if (status == proto::HS_LOCKED) return fail(L"Muitas tentativas de senha. Aguarde 30 segundos e tente novamente.");
+    if (status != proto::HS_OK) return fail(L"O servidor recusou a conexão (código " + std::to_wstring(status) + L").");
+
+    const uint8_t* snonce = sheader + 8;
+    net::HandshakeKeys hk;
+    net::deriveHandshakeKeys(password, cnonce, snonce, hk);
+    if (!net::sendAll(sock_, hk.clientProof, 32)) return fail(L"Falha de rede ao enviar a autenticação.");
+    uint8_t authReply[proto::kAuthReplySize];
+    if (!net::recvAll(sock_, authReply, sizeof(authReply))) return fail(L"O servidor encerrou a conexão durante a autenticação.");
+    if (authReply[0] != 1) return fail(L"Senha incorreta. Confira a senha exibida no computador remoto.");
+    if (!crypto::constantTimeEqual(authReply + 1, hk.serverProof, 32)) return fail(L"Falha na autenticação mútua do servidor.");
+
+    channel_.attach(sock_);
+    if (!channel_.setKeys(hk.encC2S, hk.nonceC2S, hk.encS2C, hk.nonceS2C)) return fail(L"Falha ao inicializar a criptografia AES-256-GCM.");
+
+    {
+        net::ByteWriter w;
+        w.str(getComputerNameUtf8());
+        w.u32(proto::kVersion);
+        if (!channel_.sendMsg(proto::MSG_CLIENT_HELLO, w.vec())) return fail(L"Falha ao enviar o hello.");
+    }
+
+    uint16_t type = 0;
+    std::vector<uint8_t> payload;
+    for (int tries = 0; tries < 4; ++tries) {
+        if (!channel_.recvMsg(type, payload)) return fail(L"Conexão encerrada antes do início da sessão.");
+        if (type == proto::MSG_SESSION_INFO) break;
+        if (type == proto::MSG_PING) { channel_.sendMsg(proto::MSG_PONG, payload); tries--; continue; }
+    }
+    if (type != proto::MSG_SESSION_INFO) return fail(L"Resposta inesperada do servidor.");
+    net::ByteReader r(payload);
+    ClientSessionInfo info;
+    std::string hostNameUtf8;
+    uint16_t tcount = 0;
+    if (!r.str(hostNameUtf8, 512) || !r.u16(tcount) || tcount == 0 || tcount > 64) return fail(L"Informações de sessão inválidas.");
+    info.hostName = wide(hostNameUtf8);
+    for (uint16_t i = 0; i < tcount; ++i) {
+        ClientTarget t;
+        std::string labelUtf8;
+        int32_t l = 0, tp = 0, rt = 0, bt = 0, mi = 0;
+        if (!r.str(labelUtf8, 512) || !r.i32(l) || !r.i32(tp) || !r.i32(rt) || !r.i32(bt) || !r.i32(mi)) return fail(L"Informações de tela inválidas.");
+        t.label = wide(labelUtf8);
+        t.rect = { l, tp, rt, bt };
+        t.monitorIndex = mi;
+        info.targets.push_back(t);
+    }
+    uint16_t cur = 0, fps = 30, tile = 64;
+    uint32_t flags = 0;
+    if (!r.u16(cur) || !r.u16(fps) || !r.u32(flags) || !r.u16(tile)) return fail(L"Informações de sessão incompletas.");
+    info.currentTarget = std::clamp<int>(cur, 0, int(info.targets.size()) - 1);
+    info.fps = fps ? fps : 30;
+    info.flags = flags;
+    info.tileSize = tile ? tile : 64;
+    info_ = info;
+    frameTarget_ = info.currentTarget;
+    infoOut = info;
+    alive_ = true;
+    closing_ = false;
+    senderStop_ = false;
+    return true;
+}
+
+void ClientSession::start(ClientCallbacks callbacks) {
+    cb_ = std::move(callbacks);
+    net::setTimeouts(sock_, 35000, 20000);
+    net::setNoDelay(sock_, true);
+    statWindowMs_ = net::nowMs();
+    statFrames_ = 0;
+    statBytes_ = 0;
+    fps_ = 0; mbps_ = 0; latencyMs_ = -1;
+    lastPingMs_ = 0;
+    rxThread_ = std::thread([this] { rxLoop(); });
+    sendThread_ = std::thread([this] { senderLoop(); });
+}
+
+void ClientSession::close() {
+    closing_ = true;
+    alive_ = false;
+    if (sock_ != INVALID_SOCKET) ::shutdown(sock_, SD_BOTH);
+    senderStop_ = true;
+    outCv_.notify_all();
+    if (rxThread_.joinable() && rxThread_.get_id() != std::this_thread::get_id()) rxThread_.join();
+    if (sendThread_.joinable() && sendThread_.get_id() != std::this_thread::get_id()) sendThread_.join();
+    if (sock_ != INVALID_SOCKET) net::closeSocket(sock_);
+    cleanupIncoming();
+    {
+        std::lock_guard<std::mutex> lk(outMx_);
+        outQueue_.clear();
+    }
+}
+
+void ClientSession::finishFromRx(const std::wstring& reason, bool callClosed) {
+    alive_ = false;
+    if (sock_ != INVALID_SOCKET) ::shutdown(sock_, SD_BOTH);
+    cleanupIncoming();
+    senderStop_ = true;
+    outCv_.notify_all();
+    if (callClosed) {
+        auto cb = cb_.onClosed;
+        if (cb) cb(reason);
+    }
+}
+
+void ClientSession::sendPingIfDue(bool force) {
+    uint64_t now = net::nowMs();
+    if (!force && now - lastPingMs_ < 2000) return;
+    lastPingMs_ = now;
+    net::ByteWriter w;
+    w.u64(now);
+    if (!channel_.sendMsg(proto::MSG_PING, w.vec())) {
+        alive_ = false;
+        if (sock_ != INVALID_SOCKET) ::shutdown(sock_, SD_BOTH);
+    }
+}
+
+void ClientSession::sendTransferEvent(const ClientTransferEvent& ev) {
+    auto cb = cb_.onTransfer;
+    if (cb) cb(ev);
+}
+
+void ClientSession::rxLoop() {
+    std::wstring reason;
+    closeReason_.clear();
+    uint64_t lastStat = net::nowMs();
+    statWindowMs_ = lastStat;
+    while (alive_) {
+        uint16_t type = 0;
+        std::vector<uint8_t> payload;
+        bool ok = channel_.recvMsg(type, payload);
+        if (!ok) {
+            reason = L"Conexão perdida com o computador remoto.";
+            break;
+        }
+        bool keep = true;
+        handleMessage(type, payload, keep);
+        if (!keep) {
+            reason = closeReason_.empty() ? L"Conexão encerrada." : closeReason_;
+            break;
+        }
+        sendPingIfDue();
+        uint64_t now = net::nowMs();
+        if (now - lastStat >= 1000) {
+            double sec = double(now - lastStat) / 1000.0;
+            fps_ = double(statFrames_) / sec;
+            mbps_ = double(statBytes_) / sec / 1e6;
+            statFrames_ = 0;
+            statBytes_ = 0;
+            lastStat = now;
+        }
+    }
+    if (closing_.load()) reason.clear();
+    else if (reason.empty()) reason = L"Conexão encerrada.";
+    finishFromRx(reason, !closing_.load());
+}
+
+void ClientSession::handleMessage(uint16_t type, std::vector<uint8_t>& payload, bool& keepGoing) {
+    net::ByteReader r(payload);
+    switch (type) {
+        case proto::MSG_VIDEO_FRAME: {
+            bool ok = applyFrame(payload);
+            if (!ok) {
+                keepGoing = false;
+                closeReason_ = L"Erro ao decodificar a imagem recebida.";
+                return;
+            }
+            ++statFrames_;
+            statBytes_ += payload.size();
+            if (cb_.onFrame) cb_.onFrame();
+            return;
+        }
+        case proto::MSG_CLIPBOARD: {
+            if (payload.size() > proto::kMaxClipboard) return;
+            std::wstring text = wide(std::string(reinterpret_cast<const char*>(payload.data()), payload.size()));
+            if (cb_.onClipboard) cb_.onClipboard(text);
+            return;
+        }
+        case proto::MSG_FILE_OFFER: {
+            uint32_t id = 0; uint64_t size = 0; std::string nameUtf8;
+            if (!r.u32(id) || !r.u64(size) || !r.str(nameUtf8, 1024)) { keepGoing = false; closeReason_ = L"Pacote de arquivo inválido."; return; }
+            uint8_t status = 1;
+            std::wstring name = sanitizeFileName(wide(nameUtf8));
+            if (incoming_.count(id) == 0 && size <= (1ull << 42)) {
+                std::wstring dir = getReceivedDir();
+                std::wstring finalPath = makeUniquePathClient(dir, name);
+                std::wstring partPath = finalPath + L".part";
+                HANDLE h = CreateFileW(partPath.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+                if (h != INVALID_HANDLE_VALUE) {
+                    Incoming in;
+                    in.id = id; in.name = name; in.finalPath = finalPath; in.partPath = partPath;
+                    in.size = size; in.received = 0; in.file = h; in.error = false; in.lastNotify = 0;
+                    incoming_[id] = in;
+                    status = 0;
+                    ClientTransferEvent ev;
+                    ev.outgoing = false; ev.name = name; ev.total = size; ev.cur = 0;
+                    ev.text = L"Recebendo " + name;
+                    sendTransferEvent(ev);
+                }
+            }
+            net::ByteWriter w; w.u32(id); w.u8(status);
+            channel_.sendMsg(proto::MSG_FILE_ACCEPT, w.vec());
+            return;
+        }
+        case proto::MSG_FILE_CHUNK: {
+            uint32_t id = 0, len = 0;
+            if (!r.u32(id) || !r.u32(len) || r.remaining() < len) { keepGoing = false; closeReason_ = L"Pacote de arquivo inválido."; return; }
+            auto it = incoming_.find(id);
+            if (it == incoming_.end()) return;
+            Incoming& in = it->second;
+            if (in.error) return;
+            if (in.received + len > in.size) { in.error = true; return; }
+            const uint8_t* data = payload.data() + (payload.size() - r.remaining());
+            DWORD written = 0;
+            if (len > 0 && (!WriteFile(in.file, data, len, &written, nullptr) || written != len)) { in.error = true; return; }
+            in.received += len;
+            uint64_t now = net::nowMs();
+            if (now - in.lastNotify >= 120) {
+                in.lastNotify = now;
+                ClientTransferEvent ev;
+                ev.outgoing = false; ev.name = in.name; ev.total = in.size; ev.cur = in.received;
+                ev.text = L"Recebendo " + in.name;
+                sendTransferEvent(ev);
+            }
+            return;
+        }
+        case proto::MSG_FILE_END: {
+            uint32_t id = 0;
+            if (!r.u32(id)) { keepGoing = false; closeReason_ = L"Pacote de arquivo inválido."; return; }
+            auto it = incoming_.find(id);
+            if (it == incoming_.end()) return;
+            Incoming in = it->second;
+            incoming_.erase(it);
+            if (in.file != INVALID_HANDLE_VALUE) CloseHandle(in.file);
+            bool ok = !in.error && in.received == in.size;
+            if (ok) ok = MoveFileExW(in.partPath.c_str(), in.finalPath.c_str(), 0) != FALSE;
+            if (!ok) DeleteFileW(in.partPath.c_str());
+            ClientTransferEvent ev;
+            ev.outgoing = false; ev.name = in.name; ev.done = true; ev.failed = !ok;
+            ev.total = in.size; ev.cur = ok ? in.size : in.received;
+            if (ok) ev.text = L"Arquivo recebido: " + in.name + L" — salvo em " + in.finalPath;
+            else ev.text = L"Falha ao receber o arquivo " + in.name + L".";
+            sendTransferEvent(ev);
+            return;
+        }
+        case proto::MSG_FILE_ACCEPT: {
+            uint32_t id = 0; uint8_t status = 1;
+            if (!r.u32(id) || !r.u8(status)) { keepGoing = false; closeReason_ = L"Pacote de arquivo inválido."; return; }
+            handleAccept(id, status);
+            return;
+        }
+        case proto::MSG_PING:
+            channel_.sendMsg(proto::MSG_PONG, payload);
+            return;
+        case proto::MSG_PONG: {
+            uint64_t ts = 0;
+            if (payload.size() >= 8) {
+                for (int i = 0; i < 8; ++i) ts |= uint64_t(payload[i]) << (i * 8);
+                uint64_t now = net::nowMs();
+                if (now >= ts && now - ts < 60000) latencyMs_ = int(now - ts);
+            }
+            return;
+        }
+        case proto::MSG_NOTIFY: {
+            std::wstring text = wide(std::string(reinterpret_cast<const char*>(payload.data()), payload.size()));
+            if (cb_.onNotice) cb_.onNotice(text);
+            return;
+        }
+        case proto::MSG_DISCONNECT: {
+            std::string txt(reinterpret_cast<const char*>(payload.data()), payload.size());
+            std::wstring reason = wide(txt);
+            closeReason_ = reason.empty() ? L"Conexão encerrada pelo computador remoto." : reason;
+            keepGoing = false;
+            return;
+        }
+        default:
+            return;
+    }
+}
+
+bool ClientSession::applyFrame(std::vector<uint8_t>& payload) {
+    net::ByteReader r(payload);
+    uint32_t frameId = 0, w = 0, h = 0;
+    uint16_t target = 0, tileCount = 0;
+    uint8_t flags = 0, res1 = 0;
+    uint16_t res2 = 0;
+    if (!r.u32(frameId) || !r.u32(w) || !r.u32(h) || !r.u16(target) || !r.u16(tileCount) || !r.u8(flags) || !r.u8(res1) || !r.u16(res2)) return false;
+    (void)frameId;
+    if (w == 0 || h == 0 || w > 16384 || h > 16384 || uint64_t(w) * h > 40000000ull) return false;
+    const int maxTile = std::max(64, info_.tileSize * 2);
+    bool reset = (flags & proto::FF_FULL) != 0;
+    // rxFrame_ is owned exclusively by the receive thread until published as an immutable snapshot.
+    if (reset || !rxFrame_ || rxW_ != int(w) || rxH_ != int(h)) {
+        rxFrame_ = std::make_shared<std::vector<uint8_t>>(size_t(w) * h * 4, 0);
+        rxW_ = int(w);
+        rxH_ = int(h);
+    }
+    for (uint16_t i = 0; i < tileCount; ++i) {
+        uint16_t x = 0, y = 0, tw = 0, th = 0;
+        uint8_t codec = 0, reserved = 0;
+        uint32_t dataSize = 0;
+        if (!r.u16(x) || !r.u16(y) || !r.u16(tw) || !r.u16(th) || !r.u8(codec) || !r.u8(reserved) || !r.u32(dataSize)) return false;
+        if (tw == 0 || th == 0 || tw > maxTile || th > maxTile) return false;
+        if (uint32_t(x) + tw > w || uint32_t(y) + th > h) return false;
+        if (r.remaining() < dataSize) return false;
+        const uint8_t* src = nullptr;
+        if (!r.view(src, dataSize)) return false;
+        size_t rawSize = size_t(tw) * th * 4;
+        const uint8_t* pixels = nullptr;
+        if (codec == proto::TILE_RAW) {
+            if (dataSize != rawSize) return false;
+            pixels = src;
+        } else if (codec == proto::TILE_LZ4) {
+            tileBuf_.resize(rawSize);
+            size_t ds = lz4Decompress(src, dataSize, tileBuf_.data(), rawSize);
+            if (ds != rawSize) return false;
+            pixels = tileBuf_.data();
+        } else {
+            return false;
+        }
+        size_t stride = size_t(w) * 4;
+        size_t rowBytes = size_t(tw) * 4;
+        uint8_t* dstBase = rxFrame_->data() + size_t(y) * stride + size_t(x) * 4;
+        for (uint16_t row = 0; row < th; ++row) {
+            memcpy(dstBase + size_t(row) * stride, pixels + size_t(row) * rowBytes, rowBytes);
+        }
+    }
+    if (r.remaining() != 0) return false;
+    // Publish an immutable snapshot. The UI copies the shared_ptr under a very short lock and never blocks the receiver.
+    auto snap = std::make_shared<std::vector<uint8_t>>(*rxFrame_);
+    {
+        std::lock_guard<std::mutex> lk(frameMx_);
+        presentFrame_ = std::move(snap);
+        fw_ = rxW_;
+        fh_ = rxH_;
+        presentTarget_ = target;
+    }
+    frameTarget_ = target;
+    return true;
+}
+
+bool ClientSession::snapshotFrame(std::shared_ptr<const std::vector<uint8_t>>& data, int& w, int& h, int& target) {
+    std::lock_guard<std::mutex> lk(frameMx_);
+    data = presentFrame_;
+    w = fw_; h = fh_; target = presentTarget_;
+    return data && w > 0 && h > 0 && !data->empty();
+}
+
+bool ClientSession::frameSize(int& w, int& h) {
+    std::lock_guard<std::mutex> lk(frameMx_);
+    w = fw_; h = fh_;
+    return fw_ > 0 && fh_ > 0;
+}
+
+int ClientSession::currentTarget() {
+    int t = frameTarget_.load();
+    return t;
+}
+
+void ClientSession::requestTarget(int idx) {
+    if (idx < 0 || idx >= int(info_.targets.size())) return;
+    net::ByteWriter w; w.u16(uint16_t(idx));
+    channel_.sendMsg(proto::MSG_REQUEST_TARGET, w.vec());
+}
+
+void ClientSession::sendMouse(uint8_t action, uint8_t button, int32_t data, uint16_t nx, uint16_t ny) {
+    net::ByteWriter w;
+    w.u8(action); w.u8(button); w.i32(data); w.u16(nx); w.u16(ny);
+    channel_.sendMsg(proto::MSG_MOUSE, w.vec());
+}
+
+void ClientSession::sendKey(uint16_t vk, uint16_t scan, uint32_t flags) {
+    net::ByteWriter w;
+    w.u16(vk); w.u16(scan); w.u32(flags);
+    channel_.sendMsg(proto::MSG_KEY, w.vec());
+}
+
+void ClientSession::sendClipboardUtf8(const std::string& text) {
+    if (text.size() > proto::kMaxClipboard) return;
+    channel_.sendMsg(proto::MSG_CLIPBOARD, reinterpret_cast<const uint8_t*>(text.data()), uint32_t(text.size()));
+}
+
+void ClientSession::sendSas() {
+    channel_.sendMsg(proto::MSG_SAS, nullptr, 0);
+}
+
+bool ClientSession::sendFile(const std::wstring& path, std::wstring& err) {
+    if (!alive_.load()) { err = L"Sem conexão ativa."; return false; }
+    HANDLE h = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr,
+                           OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (h == INVALID_HANDLE_VALUE) { err = L"Não foi possível abrir o arquivo."; return false; }
+    LARGE_INTEGER sz{};
+    GetFileSizeEx(h, &sz);
+    CloseHandle(h);
+    auto job = std::make_shared<OutJob>();
+    job->id = nextFileId_.fetch_add(1);
+    if (job->id == 0) job->id = nextFileId_.fetch_add(1);
+    job->path = path;
+    job->name = baseNameClient(path);
+    job->size = uint64_t(sz.QuadPart);
+    {
+        std::lock_guard<std::mutex> lk(outMx_);
+        outQueue_.push_back(job);
+    }
+    net::ByteWriter w;
+    w.u32(job->id); w.u64(job->size); w.str(utf8(job->name));
+    bool sent = channel_.sendMsg(proto::MSG_FILE_OFFER, w.vec());
+    if (!sent) {
+        job->accept = 3;
+        outCv_.notify_all();
+        err = L"Falha ao enviar a oferta de arquivo.";
+        return false;
+    }
+    ClientTransferEvent ev;
+    ev.outgoing = true; ev.name = job->name; ev.total = job->size; ev.cur = 0;
+    ev.text = L"Enviando " + job->name;
+    sendTransferEvent(ev);
+    return true;
+}
+
+void ClientSession::handleAccept(uint32_t id, uint8_t status) {
+    std::lock_guard<std::mutex> lk(outMx_);
+    for (auto& job : outQueue_) {
+        if (job->id == id) { job->accept = (status == 0) ? 1 : 2; break; }
+    }
+    outCv_.notify_all();
+}
+
+void ClientSession::senderLoop() {
+    while (true) {
+        std::shared_ptr<OutJob> job;
+        {
+            std::unique_lock<std::mutex> lk(outMx_);
+            outCv_.wait(lk, [&] {
+                if (senderStop_.load()) return true;
+                if (outQueue_.empty()) return false;
+                return outQueue_.front()->accept.load() != 0;
+            });
+            if (senderStop_.load()) break;
+            job = outQueue_.front();
+            int a = job->accept.load();
+            outQueue_.pop_front();
+            if (a != 1) {
+                lk.unlock();
+                ClientTransferEvent ev;
+                ev.outgoing = true; ev.name = job->name; ev.done = true; ev.failed = true;
+                ev.rejected = (a == 2);
+                ev.text = (a == 2) ? (L"O computador remoto recusou o arquivo " + job->name + L".")
+                                   : (L"Falha ao enviar o arquivo " + job->name + L".");
+                sendTransferEvent(ev);
+                continue;
+            }
+        }
+        HANDLE h = CreateFileW(job->path.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr,
+                               OPEN_EXISTING, FILE_FLAG_SEQUENTIAL_SCAN, nullptr);
+        if (h == INVALID_HANDLE_VALUE) {
+            ClientTransferEvent ev;
+            ev.outgoing = true; ev.name = job->name; ev.done = true; ev.failed = true;
+            ev.text = L"Não foi possível abrir o arquivo " + job->name + L".";
+            sendTransferEvent(ev);
+            continue;
+        }
+        std::vector<uint8_t> buf(proto::kFileChunk);
+        uint64_t sent = 0;
+        bool failed = false;
+        uint64_t lastNotify = 0;
+        while (alive_.load() && !senderStop_.load()) {
+            DWORD got = 0;
+            if (!ReadFile(h, buf.data(), DWORD(buf.size()), &got, nullptr)) { failed = true; break; }
+            if (got == 0) break;
+            net::ByteWriter w;
+            w.reserve(8 + got);
+            w.u32(job->id); w.u32(got); w.bytes(buf.data(), got);
+            if (!channel_.sendMsg(proto::MSG_FILE_CHUNK, w.vec())) { failed = true; break; }
+            sent += got;
+            uint64_t now = net::nowMs();
+            if (now - lastNotify >= 120) {
+                lastNotify = now;
+                ClientTransferEvent ev;
+                ev.outgoing = true; ev.name = job->name; ev.total = job->size; ev.cur = sent;
+                ev.text = L"Enviando " + job->name;
+                sendTransferEvent(ev);
+            }
+        }
+        CloseHandle(h);
+        if (!failed && sent == job->size) {
+            net::ByteWriter endW; endW.u32(job->id);
+            if (!channel_.sendMsg(proto::MSG_FILE_END, endW.vec())) failed = true;
+        } else if (!failed) {
+            failed = true;
+        }
+        if (senderStop_.load() || !alive_.load()) failed = true;
+        ClientTransferEvent ev;
+        ev.outgoing = true; ev.name = job->name; ev.done = true; ev.failed = failed;
+        ev.total = job->size; ev.cur = sent;
+        ev.text = failed ? (L"Falha ao enviar o arquivo " + job->name + L".") : (L"Arquivo enviado: " + job->name);
+        sendTransferEvent(ev);
+    }
+}
+
+void ClientSession::cleanupIncoming() {
+    for (auto& kv : incoming_) {
+        if (kv.second.file != INVALID_HANDLE_VALUE) CloseHandle(kv.second.file);
+        DeleteFileW(kv.second.partPath.c_str());
+    }
+    incoming_.clear();
+}

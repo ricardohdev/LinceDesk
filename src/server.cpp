@@ -1,0 +1,1197 @@
+#include "net.h"
+#include "server.h"
+#include "crypto.h"
+#include "codec.h"
+#include "input.h"
+#include "common.h"
+#include <algorithm>
+#include <deque>
+#include <unordered_map>
+#include <cstdio>
+#include <cstring>
+#include <mmsystem.h>
+
+namespace {
+
+constexpr DWORD kHandshakeTimeoutMs = 9000;
+constexpr DWORD kSessionRecvTimeoutMs = 35000;
+constexpr DWORD kSessionSendTimeoutMs = 20000;
+
+std::wstring baseNameW(const std::wstring& path) {
+    size_t p = path.find_last_of(L"\\/");
+    return p == std::wstring::npos ? path : path.substr(p + 1);
+}
+
+std::wstring makeUniquePath(const std::wstring& dir, const std::wstring& fileName) {
+    std::wstring stem = fileName, ext;
+    size_t dot = fileName.find_last_of(L'.');
+    if (dot != std::wstring::npos && dot > 0) {
+        stem = fileName.substr(0, dot);
+        ext = fileName.substr(dot);
+    }
+    std::wstring candidate = dir + L"\\" + fileName;
+    for (int i = 1; i < 10000; ++i) {
+        if (GetFileAttributesW(candidate.c_str()) == INVALID_FILE_ATTRIBUTES &&
+            GetFileAttributesW((candidate + L".part").c_str()) == INVALID_FILE_ATTRIBUTES) {
+            return candidate;
+        }
+        candidate = dir + L"\\" + stem + L" (" + std::to_wstring(i) + L")" + ext;
+    }
+    return dir + L"\\" + std::to_wstring(GetTickCount64()) + L"_" + fileName;
+}
+
+struct IncomingFileState {
+    uint32_t id = 0;
+    std::wstring name;
+    std::wstring finalPath;
+    std::wstring partPath;
+    uint64_t size = 0;
+    uint64_t received = 0;
+    HANDLE file = INVALID_HANDLE_VALUE;
+    bool error = false;
+    uint64_t lastNotify = 0;
+};
+
+struct OutJob {
+    uint32_t id = 0;
+    std::wstring path;
+    std::wstring name;
+    uint64_t size = 0;
+    uint64_t sent = 0;
+    std::atomic<int> accept{0}; // 0 pending, 1 accepted, 2 rejected
+    HANDLE file = INVALID_HANDLE_VALUE;
+    uint64_t lastNotify = 0;
+};
+
+struct PressedKey {
+    uint16_t scan = 0;
+    uint32_t flags = 0;
+};
+
+} // namespace
+
+class Session : public std::enable_shared_from_this<Session> {
+public:
+    Session(Server* server, SOCKET sock, std::string ip, std::string clientName,
+            const net::HandshakeKeys& hk, std::vector<CaptureTarget> targets, int initialTarget, int fps)
+        : server_(server), sock_(sock), clientIp_(std::move(ip)), clientName_(std::move(clientName)),
+          targets_(std::move(targets)), fps_(std::clamp(fps, 5, 60)), targetIndex_(initialTarget), startMs_(net::nowMs()) {
+        if (targets_.empty()) targets_.push_back(CaptureTarget{ 0, { 0, 0, 1, 1 }, L"Tela" });
+        int clampedTarget = std::clamp(targetIndex_.load(), 0, int(targets_.size()) - 1);
+        targetIndex_ = clampedTarget;
+        channel_.attach(sock_);
+        channel_.setKeys(hk.encS2C, hk.nonceS2C, hk.encC2S, hk.nonceC2S);
+        // The pre-session handshake channel consumed MSG_CLIENT_HELLO as c2s record #0.
+        channel_.setRecvSeq(1);
+    }
+
+    ~Session() {
+        cleanupTransfers();
+        net::closeSocket(sock_);
+    }
+
+    bool begin() {
+        net::setTimeouts(sock_, kSessionRecvTimeoutMs, kSessionSendTimeoutMs);
+        if (!sendSessionInfo()) return false;
+        captureThread_ = std::thread([this] { captureLoop(); });
+        return true;
+    }
+
+    // Runs the receive loop on the caller thread. Returns when the session ends, after cleanup.
+    void run() {
+        net::setTimeouts(sock_, kSessionRecvTimeoutMs, kSessionSendTimeoutMs);
+        net::enableKeepAlive(sock_, 10000, 2000);
+        rxLoop();
+        {
+            std::lock_guard<std::mutex> lk(reasonMx_);
+            if (stopReason_.empty()) stopReason_ = L"Conexão perdida com o cliente.";
+        }
+        alive_ = false;
+        ::shutdown(sock_, SD_BOTH);
+        if (captureThread_.joinable()) captureThread_.join();
+        releaseInputs();
+        server_->onSessionEnded(this);
+    }
+
+    void requestStop(const std::wstring& reason) {
+        bool wasAlive = alive_.exchange(false);
+        {
+            std::lock_guard<std::mutex> lk(reasonMx_);
+            if (stopReason_.empty()) stopReason_ = reason;
+        }
+        if (wasAlive) {
+            std::string r = utf8(reason);
+            if (!r.empty()) channel_.sendMsg(proto::MSG_DISCONNECT, reinterpret_cast<const uint8_t*>(r.data()), uint32_t(r.size()));
+            // Half-close the send side so the client receives the DISCONNECT message and closes the socket.
+            ::shutdown(sock_, SD_SEND);
+        } else {
+            ::shutdown(sock_, SD_BOTH);
+        }
+    }
+
+    std::wstring stopReason() const {
+        std::lock_guard<std::mutex> lk(reasonMx_);
+        return stopReason_.empty() ? L"Conexão encerrada." : stopReason_;
+    }
+
+    std::wstring clientName() const { return wide(clientName_); }
+    std::string clientIp() const { return clientIp_; }
+    int latencyMs() const { return rttMs_.load(); }
+    uint64_t startMs() const { return startMs_; }
+    int targetIndex() const { return targetIndex_.load(); }
+    const std::vector<CaptureTarget>& targets() const { return targets_; }
+
+    bool sendClipboardUtf8(const std::string& text) {
+        if (!alive_) return false;
+        if (text.size() > proto::kMaxClipboard) return false;
+        return channel_.sendMsg(proto::MSG_CLIPBOARD, reinterpret_cast<const uint8_t*>(text.data()), uint32_t(text.size()));
+    }
+
+    bool queueOutgoingFile(const std::wstring& path, std::wstring& err) {
+        if (!alive_) { err = L"Sem cliente conectado."; return false; }
+        HANDLE h = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr,
+                               OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+        if (h == INVALID_HANDLE_VALUE) { err = L"Não foi possível abrir o arquivo para leitura."; return false; }
+        LARGE_INTEGER sz{};
+        GetFileSizeEx(h, &sz);
+        CloseHandle(h);
+        auto job = std::make_shared<OutJob>();
+        job->id = nextFileId_.fetch_add(1);
+        if (job->id == 0) job->id = nextFileId_.fetch_add(1);
+        job->path = path;
+        job->name = baseNameW(path);
+        job->size = uint64_t(sz.QuadPart);
+        {
+            std::lock_guard<std::mutex> lk(outMx_);
+            outQueue_.push_back(job);
+        }
+        net::ByteWriter w;
+        w.u32(job->id); w.u64(job->size); w.str(utf8(job->name));
+        if (!channel_.sendMsg(proto::MSG_FILE_OFFER, w.vec())) {
+            err = L"Falha ao enviar a oferta de arquivo.";
+            return false;
+        }
+        ServerEvent ev;
+        ev.type = ServerEventType::Transfer;
+        ev.direction = 2;
+        ev.text = job->name;
+        ev.total = job->size;
+        ev.cur = 0;
+        server_->postEvent(std::move(ev));
+        return true;
+    }
+
+private:
+    bool sendSessionInfo() {
+        net::ByteWriter w;
+        w.str(getComputerNameUtf8());
+        w.u16(uint16_t(targets_.size()));
+        for (const auto& t : targets_) {
+            w.str(utf8(t.label));
+            w.i32(t.rect.left); w.i32(t.rect.top); w.i32(t.rect.right); w.i32(t.rect.bottom);
+            w.i32(t.monitorIndex);
+        }
+        w.u16(uint16_t(targetIndex_.load()));
+        w.u16(uint16_t(fps_));
+        w.u32(proto::SF_CLIPBOARD | proto::SF_FILES);
+        w.u16(uint16_t(proto::kTileSize));
+        return channel_.sendMsg(proto::MSG_SESSION_INFO, w.vec());
+    }
+
+    RECT currentTargetRect() const {
+        int idx = targetIndex_.load();
+        if (idx < 0 || idx >= int(targets_.size())) idx = 0;
+        return targets_[idx].rect;
+    }
+
+    void rxLoop() {
+        while (alive_) {
+            uint16_t type = 0;
+            std::vector<uint8_t> payload;
+            if (!channel_.recvMsg(type, payload)) break;
+            if (!handleMessage(type, payload)) break;
+        }
+    }
+
+    bool handleMessage(uint16_t type, std::vector<uint8_t>& payload) {
+        net::ByteReader r(payload);
+        switch (type) {
+            case proto::MSG_MOUSE: {
+                uint8_t action = 0, button = 0;
+                int32_t data = 0;
+                uint16_t nx = 0, ny = 0;
+                if (!r.u8(action) || !r.u8(button) || !r.i32(data) || !r.u16(nx) || !r.u16(ny)) return false;
+                RECT tr = currentTargetRect();
+                input::injectMouse(action, button, data, nx, ny, tr);
+                lastNx_ = nx; lastNy_ = ny; haveLastPos_ = true;
+                if (action == proto::MOUSE_DOWN) {
+                    if (button < 8) pressedButtons_ |= (1u << button);
+                } else if (action == proto::MOUSE_UP) {
+                    if (button < 8) pressedButtons_ &= ~(1u << button);
+                }
+                return true;
+            }
+            case proto::MSG_KEY: {
+                uint16_t vk = 0, scan = 0;
+                uint32_t flags = 0;
+                if (!r.u16(vk) || !r.u16(scan) || !r.u32(flags)) return false;
+                bool down = (flags & proto::KEY_DOWN) != 0;
+                if (!input::injectKey(vk, scan, flags)) {
+                    // Retry once using MapVirtualKey when the client did not supply a scan code.
+                    if (vk != 0) {
+                        scan = uint16_t(MapVirtualKeyW(vk, MAPVK_VK_TO_VSC));
+                        input::injectKey(vk, scan, flags);
+                    }
+                }
+                if (down) pressedKeys_[vk] = PressedKey{ scan, flags };
+                else pressedKeys_.erase(vk);
+                return true;
+            }
+            case proto::MSG_CLIPBOARD: {
+                if (payload.size() > proto::kMaxClipboard) return true;
+                ServerEvent ev;
+                ev.type = ServerEventType::IncomingClipboard;
+                ev.text = wide(std::string(reinterpret_cast<const char*>(payload.data()), payload.size()));
+                server_->postEvent(std::move(ev));
+                return true;
+            }
+            case proto::MSG_REQUEST_TARGET: {
+                uint16_t idx = 0;
+                if (!r.u16(idx)) return false;
+                if (idx < targets_.size() && idx != targetIndex_.load()) {
+                    targetIndex_ = idx;
+                    forceFull_ = true;
+                    ServerEvent ev;
+                    ev.type = ServerEventType::TargetChanged;
+                    ev.text = targets_[idx].label;
+                    ev.cur = idx;
+                    server_->postEvent(std::move(ev));
+                }
+                return true;
+            }
+            case proto::MSG_FILE_OFFER: {
+                uint32_t id = 0; uint64_t size = 0; std::string nameUtf8;
+                if (!r.u32(id) || !r.u64(size) || !r.str(nameUtf8, 1024)) return false;
+                handleIncomingOffer(id, size, nameUtf8);
+                return true;
+            }
+            case proto::MSG_FILE_CHUNK: {
+                uint32_t id = 0, len = 0;
+                if (!r.u32(id) || !r.u32(len) || r.remaining() < len) return false;
+                handleIncomingChunk(id, payload.data() + (payload.size() - r.remaining()), len);
+                return true;
+            }
+            case proto::MSG_FILE_END: {
+                uint32_t id = 0;
+                if (!r.u32(id)) return false;
+                handleIncomingEnd(id);
+                return true;
+            }
+            case proto::MSG_FILE_ACCEPT: {
+                uint32_t id = 0; uint8_t status = 1;
+                if (!r.u32(id) || !r.u8(status)) return false;
+                std::lock_guard<std::mutex> lk(outMx_);
+                for (auto& job : outQueue_) {
+                    if (job->id == id) { job->accept = (status == 0) ? 1 : 2; break; }
+                }
+                return true;
+            }
+            case proto::MSG_PING:
+                channel_.sendMsg(proto::MSG_PONG, payload);
+                return true;
+            case proto::MSG_PONG: {
+                uint64_t ts = 0;
+                if (payload.size() >= 8) {
+                    for (int i = 0; i < 8; ++i) ts |= uint64_t(payload[i]) << (i * 8);
+                    uint64_t now = net::nowMs();
+                    if (now >= ts && now - ts < 60000) rttMs_ = int(now - ts);
+                }
+                return true;
+            }
+            case proto::MSG_SAS:
+                input::sendSas();
+                log(0, L"Ctrl+Alt+Del solicitado pelo cliente.");
+                return true;
+            case proto::MSG_DISCONNECT:
+                return false;
+            default:
+                return true;
+        }
+    }
+
+    void releaseInputs() {
+        RECT tr = currentTargetRect();
+        if (pressedButtons_ && haveLastPos_) {
+            for (int b = 0; b < 8; ++b) {
+                if (pressedButtons_ & (1u << b)) input::injectMouse(proto::MOUSE_UP, uint8_t(b), 0, lastNx_, lastNy_, tr);
+            }
+        }
+        pressedButtons_ = 0;
+        for (auto& kv : pressedKeys_) {
+            input::injectKey(kv.first, kv.second.scan, kv.second.flags & proto::KEY_EXTENDED);
+        }
+        pressedKeys_.clear();
+    }
+
+    void handleIncomingOffer(uint32_t id, uint64_t size, const std::string& nameUtf8) {
+        if (size > (1ull << 42)) { sendFileAccept(id, 1); return; }
+        std::wstring name = sanitizeFileName(wide(nameUtf8));
+        std::wstring dir = getReceivedDir();
+        std::wstring finalPath = makeUniquePath(dir, name);
+        std::wstring partPath = finalPath + L".part";
+        HANDLE h = CreateFileW(partPath.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+        if (h == INVALID_HANDLE_VALUE) {
+            sendFileAccept(id, 1);
+            log(3, L"Não foi possível criar o arquivo para receber: " + name);
+            return;
+        }
+        auto& st = incoming_[id];
+        st.id = id; st.name = name; st.finalPath = finalPath; st.partPath = partPath;
+        st.size = size; st.received = 0; st.file = h; st.error = false; st.lastNotify = 0;
+        sendFileAccept(id, 0);
+        ServerEvent ev;
+        ev.type = ServerEventType::Transfer;
+        ev.direction = 1;
+        ev.text = name;
+        ev.detail = finalPath;
+        ev.total = size;
+        ev.cur = 0;
+        server_->postEvent(std::move(ev));
+    }
+
+    void sendFileAccept(uint32_t id, uint8_t status) {
+        net::ByteWriter w;
+        w.u32(id); w.u8(status);
+        channel_.sendMsg(proto::MSG_FILE_ACCEPT, w.vec());
+    }
+
+    void handleIncomingChunk(uint32_t id, const uint8_t* data, uint32_t len) {
+        auto it = incoming_.find(id);
+        if (it == incoming_.end()) return;
+        IncomingFileState& st = it->second;
+        if (st.error) return;
+        if (st.received + len > st.size) {
+            st.error = true;
+            return;
+        }
+        DWORD written = 0;
+        if (len > 0 && (!WriteFile(st.file, data, len, &written, nullptr) || written != len)) {
+            st.error = true;
+            return;
+        }
+        st.received += len;
+        uint64_t now = net::nowMs();
+        if (now - st.lastNotify >= 120) {
+            st.lastNotify = now;
+            ServerEvent ev;
+            ev.type = ServerEventType::Transfer;
+            ev.direction = 1;
+            ev.text = st.name;
+            ev.detail = st.finalPath;
+            ev.total = st.size;
+            ev.cur = st.received;
+            server_->postEvent(std::move(ev));
+        }
+    }
+
+    void handleIncomingEnd(uint32_t id) {
+        auto it = incoming_.find(id);
+        if (it == incoming_.end()) return;
+        IncomingFileState st = it->second;
+        incoming_.erase(it);
+        if (st.file != INVALID_HANDLE_VALUE) { CloseHandle(st.file); st.file = INVALID_HANDLE_VALUE; }
+        bool ok = !st.error && st.received == st.size;
+        if (ok) {
+            if (!MoveFileExW(st.partPath.c_str(), st.finalPath.c_str(), 0)) ok = false;
+        }
+        if (!ok) {
+            DeleteFileW(st.partPath.c_str());
+        }
+        ServerEvent ev;
+        ev.type = ServerEventType::Transfer;
+        ev.direction = 1;
+        ev.text = st.name;
+        ev.detail = ok ? st.finalPath : L"Falha ao receber o arquivo.";
+        ev.total = st.size;
+        ev.cur = ok ? st.size : st.received;
+        ev.done = true;
+        ev.failed = !ok;
+        server_->postEvent(std::move(ev));
+        log(ok ? 1 : 3, ok ? (L"Arquivo recebido: " + st.name) : (L"Falha ao receber o arquivo: " + st.name));
+    }
+
+    void cleanupTransfers() {
+        for (auto& kv : incoming_) {
+            if (kv.second.file != INVALID_HANDLE_VALUE) CloseHandle(kv.second.file);
+            DeleteFileW(kv.second.partPath.c_str());
+        }
+        incoming_.clear();
+        std::lock_guard<std::mutex> lk(outMx_);
+        for (auto& job : outQueue_) {
+            if (job->file != INVALID_HANDLE_VALUE) { CloseHandle(job->file); job->file = INVALID_HANDLE_VALUE; }
+        }
+        outQueue_.clear();
+    }
+
+    bool hasPendingOutgoing() const {
+        std::lock_guard<std::mutex> lk(outMx_);
+        return !outQueue_.empty();
+    }
+
+    void popFrontJob(const std::shared_ptr<OutJob>& job) {
+        std::lock_guard<std::mutex> lk(outMx_);
+        if (!outQueue_.empty() && outQueue_.front() == job) outQueue_.pop_front();
+    }
+
+    // Sends queued outgoing files, up to byteBudget per call. Runs on the capture thread.
+    bool pumpOutgoing(size_t byteBudget) {
+        bool activity = false;
+        while (byteBudget > 0 && alive_) {
+            std::shared_ptr<OutJob> job;
+            {
+                std::lock_guard<std::mutex> lk(outMx_);
+                if (outQueue_.empty()) break;
+                job = outQueue_.front();
+            }
+            int st = job->accept.load();
+            if (st == 0) break;
+            if (st == 2) {
+                popFrontJob(job);
+                ServerEvent ev;
+                ev.type = ServerEventType::Transfer;
+                ev.direction = 2;
+                ev.text = job->name;
+                ev.detail = L"O computador remoto recusou o arquivo.";
+                ev.done = true; ev.failed = true;
+                server_->postEvent(std::move(ev));
+                activity = true;
+                continue;
+            }
+            if (job->file == INVALID_HANDLE_VALUE) {
+                job->file = CreateFileW(job->path.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr,
+                                        OPEN_EXISTING, FILE_FLAG_SEQUENTIAL_SCAN, nullptr);
+                if (job->file == INVALID_HANDLE_VALUE) {
+                    popFrontJob(job);
+                    ServerEvent ev;
+                    ev.type = ServerEventType::Transfer; ev.direction = 2; ev.text = job->name;
+                    ev.detail = L"Não foi possível abrir o arquivo."; ev.done = true; ev.failed = true;
+                    server_->postEvent(std::move(ev));
+                    activity = true;
+                    continue;
+                }
+            }
+            DWORD want = DWORD(std::min<size_t>(byteBudget, proto::kFileChunk));
+            if (want == 0) want = proto::kFileChunk;
+            chunkBuf_.resize(want);
+            DWORD got = 0;
+            BOOL readOk = ReadFile(job->file, chunkBuf_.data(), want, &got, nullptr);
+            if (!readOk) {
+                CloseHandle(job->file); job->file = INVALID_HANDLE_VALUE;
+                popFrontJob(job);
+                ServerEvent ev;
+                ev.type = ServerEventType::Transfer; ev.direction = 2; ev.text = job->name;
+                ev.detail = L"Erro de leitura do arquivo."; ev.done = true; ev.failed = true;
+                server_->postEvent(std::move(ev));
+                activity = true;
+                continue;
+            }
+            if (got == 0) {
+                CloseHandle(job->file); job->file = INVALID_HANDLE_VALUE;
+                bool good = (job->sent == job->size);
+                if (good) {
+                    net::ByteWriter endW; endW.u32(job->id);
+                    channel_.sendMsg(proto::MSG_FILE_END, endW.vec());
+                }
+                popFrontJob(job);
+                ServerEvent ev;
+                ev.type = ServerEventType::Transfer; ev.direction = 2; ev.text = job->name;
+                ev.detail = good ? L"Arquivo enviado." : L"O arquivo mudou durante o envio.";
+                ev.cur = job->sent; ev.total = job->size; ev.done = true; ev.failed = !good;
+                server_->postEvent(std::move(ev));
+                activity = true;
+                continue;
+            }
+            net::ByteWriter w;
+            w.reserve(8 + got);
+            w.u32(job->id); w.u32(got); w.bytes(chunkBuf_.data(), got);
+            if (!channel_.sendMsg(proto::MSG_FILE_CHUNK, w.vec())) {
+                alive_ = false;
+                ::shutdown(sock_, SD_BOTH);
+                return activity;
+            }
+            job->sent += got;
+            byteBudget -= got;
+            activity = true;
+            uint64_t now = net::nowMs();
+            if (now - job->lastNotify >= 120) {
+                job->lastNotify = now;
+                ServerEvent ev;
+                ev.type = ServerEventType::Transfer; ev.direction = 2; ev.text = job->name;
+                ev.cur = job->sent; ev.total = job->size;
+                server_->postEvent(std::move(ev));
+            }
+        }
+        return activity;
+    }
+
+    struct EncodedTile {
+        uint16_t x = 0, y = 0, w = 0, h = 0;
+        uint8_t codec = proto::TILE_RAW;
+        std::vector<uint8_t> data;
+    };
+
+    void captureLoop() {
+        ScreenCapturer cap;
+        const int TS = proto::kTileSize;
+        int appliedTarget = -2;
+        int tileCols = 0, tileRows = 0;
+        std::vector<uint64_t> prevHash;
+        std::vector<int> dirty;
+        std::vector<EncodedTile> encoded;
+        EncodedTile seqTile;
+        std::vector<uint8_t> tileRaw, tileComp;
+        int curH = 0;
+        tileRaw.reserve(TS * TS * 4);
+        tileComp.resize(lz4MaxCompressedSize(TS * TS * 4) + 64);
+        uint32_t frameId = 0;
+        uint64_t nextFrameUs = net::nowUs();
+        const uint64_t frameIntervalUs = std::max<uint64_t>(1, 1000000ull / uint64_t(fps_));
+        uint64_t lastPing = 0;
+        int capFailCount = 0;
+        bool profile = GetEnvironmentVariableW(L"LINCEDESK_PROFILE", nullptr, 0) > 0;
+        uint64_t profStart = net::nowUs(), profGrab = 0, profHash = 0, profSend = 0, profTiles = 0, profBytes = 0, profFrames = 0;
+        std::wstring lastBackend;
+        unsigned hwThreads = std::thread::hardware_concurrency();
+        if (hwThreads == 0) hwThreads = 2;
+        const int maxEncodeThreads = int(std::min<unsigned>(4u, hwThreads));
+
+        auto encodeTile = [&](int idx, const uint8_t* src, int w, std::vector<uint8_t>& rawBuf, std::vector<uint8_t>& compBuf, EncodedTile& out) {
+            int tx = idx % tileCols, ty = idx / tileCols;
+            int px = tx * TS, py = ty * TS;
+            int tw = std::min(TS, w - px), th = std::min(TS, curH - py);
+            rawBuf.resize(size_t(tw) * th * 4);
+            for (int row = 0; row < th; ++row) {
+                memcpy(rawBuf.data() + size_t(row) * tw * 4,
+                       src + (size_t(py + row) * w + px) * 4, size_t(tw) * 4);
+            }
+            size_t rawSize = rawBuf.size();
+            size_t compSize = lz4Compress(rawBuf.data(), rawSize, compBuf.data(), compBuf.size());
+            out.x = uint16_t(px); out.y = uint16_t(py); out.w = uint16_t(tw); out.h = uint16_t(th);
+            if (compSize > 0 && compSize < rawSize) {
+                out.codec = proto::TILE_LZ4;
+                out.data.assign(compBuf.data(), compBuf.data() + compSize);
+            } else {
+                out.codec = proto::TILE_RAW;
+                out.data.assign(rawBuf.begin(), rawBuf.end());
+            }
+        };
+
+        while (alive_) {
+            bool fileActivity = pumpOutgoing(size_t(proto::kFileChunk) * 6);
+            bool queuePending = hasPendingOutgoing();
+            uint64_t nowMsVal = net::nowMs();
+            uint64_t nowUs = net::nowUs();
+            int target = targetIndex_.load();
+            if (target < 0 || target >= int(targets_.size())) target = 0;
+            bool switchTarget = (target != appliedTarget);
+            bool wantNow = switchTarget || forceFull_.load() || nowUs >= nextFrameUs;
+
+            if (switchTarget) {
+                std::wstring err;
+                if (!cap.init(targets_[target].rect, err)) {
+                    if (capFailCount++ < 3) log(3, L"Falha ao capturar tela: " + err);
+                    Sleep(300);
+                    nextFrameUs = net::nowUs();
+                    continue;
+                }
+                int w = cap.width(), h = cap.height();
+                tileCols = (w + TS - 1) / TS;
+                tileRows = (h + TS - 1) / TS;
+                prevHash.assign(size_t(tileCols) * tileRows, 0);
+                appliedTarget = target;
+                forceFull_ = true;
+                if (cap.backendInfo() != lastBackend) {
+                    lastBackend = cap.backendInfo();
+                    log(0, L"Captura de tela (" + targets_[target].label + L"): " + lastBackend);
+                }
+            }
+
+            if (wantNow && appliedTarget >= 0) {
+                uint64_t pG0 = profile ? net::nowUs() : 0;
+                ScreenCapturer::GrabResult gr = cap.grab();
+                if (profile) profGrab += net::nowUs() - pG0;
+                if (cap.backendInfo() != lastBackend) {
+                    lastBackend = cap.backendInfo();
+                    log(0, L"Captura de tela alterada: " + lastBackend);
+                }
+                if (gr == ScreenCapturer::GrabResult::Unchanged) {
+                    // DXGI reported no new desktop image (static screen or cursor-only update).
+                    uint64_t doneUs = net::nowUs();
+                    nextFrameUs += frameIntervalUs;
+                    if (nextFrameUs <= doneUs + 1) nextFrameUs = doneUs + 1;
+                    if (switchTarget) nextFrameUs = doneUs + 2000;
+                } else if (gr == ScreenCapturer::GrabResult::Failed) {
+                    if (capFailCount++ < 3) log(2, L"Falha temporária ao ler a tela (desktop bloqueado ou em transição?).");
+                    nextFrameUs = net::nowUs() + 250000;
+                } else {
+                    capFailCount = 0;
+                    int w = cap.width(), h = cap.height();
+                    int stride = w * 4;
+                    bool full = forceFull_.exchange(false) || switchTarget;
+                    const uint8_t* cur = cap.data();
+                    curH = h;
+                    dirty.clear();
+                    uint64_t pH0 = profile ? net::nowUs() : 0;
+                    for (int ty = 0; ty < tileRows; ++ty) {
+                        for (int tx = 0; tx < tileCols; ++tx) {
+                            int px = tx * TS, py = ty * TS;
+                            int tw = std::min(TS, w - px), th = std::min(TS, h - py);
+                            size_t idx = size_t(ty) * tileCols + tx;
+                            uint64_t hsh = hashTile(cur + (size_t(py) * w + px) * 4, stride, tw, th);
+                            if (full || hsh != prevHash[idx]) {
+                                dirty.push_back(int(idx));
+                                prevHash[idx] = hsh;
+                            }
+                        }
+                    }
+                    uint64_t pS0 = profile ? net::nowUs() : 0;
+                    if (profile) profHash += pS0 - pH0;
+                    if (!dirty.empty()) {
+                        bool parallel = false;
+                        if (dirty.size() >= 24 && maxEncodeThreads > 1) {
+                            // Parallel LZ4 across tile ranges (full-screen pan/zoom).
+                            parallel = true;
+                            encoded.resize(dirty.size());
+                            const int T = std::min<int>(maxEncodeThreads, int(dirty.size() / 6));
+                            const int chunk = int((dirty.size() + size_t(T) - 1) / size_t(T));
+                            auto worker = [&](int t) {
+                                int a = t * chunk, b = std::min<int>(int(dirty.size()), (t + 1) * chunk);
+                                std::vector<uint8_t> raw, comp(lz4MaxCompressedSize(TS * TS * 4) + 64);
+                                for (int i = a; i < b; ++i) encodeTile(dirty[size_t(i)], cur, w, raw, comp, encoded[size_t(i)]);
+                            };
+                            std::vector<std::thread> pool;
+                            for (int t = 1; t < T; ++t) pool.emplace_back(worker, t);
+                            worker(0);
+                            for (auto& th : pool) th.join();
+                        }
+
+                        net::ByteWriter fw;
+                        size_t reserveBytes = std::min<size_t>(dirty.size() * 512 + 64, 2u * 1024 * 1024);
+                        fw.reserve(reserveBytes);
+                        fw.u32(frameId++);
+                        fw.u32(uint32_t(w));
+                        fw.u32(uint32_t(h));
+                        fw.u16(uint16_t(target));
+                        fw.u16(0); // tileCount patched below
+                        fw.u8(full ? proto::FF_FULL : 0);
+                        fw.u8(0);
+                        fw.u16(0);
+                        uint16_t tilesWritten = 0;
+                        bool overflow = false;
+                        for (size_t di = 0; di < dirty.size(); ++di) {
+                            EncodedTile* et = nullptr;
+                            if (parallel) {
+                                et = &encoded[di];
+                            } else {
+                                seqTile.data.clear();
+                                encodeTile(dirty[di], cur, w, tileRaw, tileComp, seqTile);
+                                et = &seqTile;
+                            }
+                            if (fw.size() + 14 + et->data.size() > proto::kMaxRecord - 16) {
+                                overflow = true;
+                                // Tiles not sent must be detected again on the next frame.
+                                for (size_t k = di; k < dirty.size(); ++k) prevHash[size_t(dirty[k])] = 0;
+                                break;
+                            }
+                            fw.u16(et->x); fw.u16(et->y); fw.u16(et->w); fw.u16(et->h);
+                            fw.u8(et->codec); fw.u8(0); fw.u32(uint32_t(et->data.size()));
+                            fw.bytes(et->data.data(), et->data.size());
+                            ++tilesWritten;
+                        }
+                        if (tilesWritten > 0) {
+                            fw.vec()[14] = uint8_t(tilesWritten);
+                            fw.vec()[15] = uint8_t(tilesWritten >> 8);
+                            if (!channel_.sendMsg(proto::MSG_VIDEO_FRAME, fw.vec())) {
+                                log(3, L"Falha ao enviar quadro de vídeo ao cliente; encerrando sessão.");
+                                alive_ = false;
+                                ::shutdown(sock_, SD_BOTH);
+                                break;
+                            } else if (profile) {
+                                profBytes += fw.size();
+                            }
+                            if (profile) profTiles += tilesWritten;
+                        }
+                        if (overflow) {
+                            forceFull_ = false;
+                            if (capFailCount++ < 3) log(2, L"Quadro grande demais para envio em uma única mensagem; parte das regiões será enviada nos próximos quadros.");
+                        }
+                    }
+                    if (profile) {
+                        profSend += net::nowUs() - pS0;
+                        ++profFrames;
+                        uint64_t nowU = net::nowUs();
+                        if (nowU - profStart >= 2000000) {
+                            double secs = double(nowU - profStart) / 1e6;
+                            double ms = 1000.0;
+                            wchar_t buf[320];
+                            swprintf(buf, 320, L"[perfil] %.1f fps | captura %.1f ms | diff %.1f ms | codificar+enviar %.1f ms | regioes/quadro %.0f | %.2f MB/s",
+                                     double(profFrames) / secs, double(profGrab) / double(profFrames) / ms,
+                                     double(profHash) / double(profFrames) / ms, double(profSend) / double(profFrames) / ms,
+                                     double(profTiles) / double(profFrames), double(profBytes) / secs / 1e6);
+                            appendLogFile(buf);
+                            profStart = nowU; profGrab = profHash = profSend = profTiles = profBytes = profFrames = 0;
+                        }
+                    }
+                    // Fixed-rate pacing in microseconds (avoids 60 Hz drift caused by integer millisecond intervals).
+                    uint64_t doneUs = net::nowUs();
+                    nextFrameUs += frameIntervalUs;
+                    if (nextFrameUs <= doneUs + 1) nextFrameUs = doneUs + 1;
+                }
+            }
+
+            if (nowMsVal - lastPing >= 2000) {
+                lastPing = nowMsVal;
+                net::ByteWriter pw; pw.u64(nowMsVal);
+                if (!channel_.sendMsg(proto::MSG_PING, pw.vec())) {
+                    alive_ = false;
+                    ::shutdown(sock_, SD_BOTH);
+                    break;
+                }
+            }
+
+            if (fileActivity) {
+                Sleep(1);
+            } else if (queuePending) {
+                Sleep(2);
+            } else {
+                int64_t waitUs = int64_t(nextFrameUs) - int64_t(net::nowUs());
+                if (waitUs > 1500) {
+                    int64_t ms = (waitUs - 500) / 1000;
+                    if (ms < 1) ms = 1;
+                    if (ms > 40) ms = 40;
+                    Sleep(DWORD(ms));
+                } else if (waitUs > 120) {
+                    Sleep(0); // yield the rest of the time slice, then poll the deadline (sub-millisecond accuracy)
+                }
+            }
+        }
+    }
+
+    void log(int level, const std::wstring& text) {
+        appendLogFile(text);
+        ServerEvent ev;
+        ev.type = ServerEventType::Log;
+        ev.level = level;
+        ev.text = text;
+        server_->postEvent(std::move(ev));
+    }
+
+    Server* server_;
+    SOCKET sock_;
+    std::string clientIp_;
+    std::string clientName_;
+    net::EncryptedChannel channel_;
+    std::vector<CaptureTarget> targets_;
+    int fps_;
+    std::atomic<bool> alive_{true};
+    std::atomic<int> targetIndex_;
+    std::atomic<bool> forceFull_{true};
+    std::atomic<int> rttMs_{-1};
+    uint64_t startMs_;
+    std::thread captureThread_;
+    mutable std::mutex reasonMx_;
+    std::wstring stopReason_;
+    std::string clientHelloName_;
+
+    // Input tracking (rx thread only).
+    uint32_t pressedButtons_ = 0;
+    uint16_t lastNx_ = 0, lastNy_ = 0;
+    bool haveLastPos_ = false;
+    std::unordered_map<uint16_t, PressedKey> pressedKeys_;
+
+    // Transfers.
+    std::atomic<uint32_t> nextFileId_{1};
+    std::unordered_map<uint32_t, IncomingFileState> incoming_;
+    mutable std::mutex outMx_;
+    std::deque<std::shared_ptr<OutJob>> outQueue_;
+    std::vector<uint8_t> chunkBuf_;
+    uint64_t chunkReadBytes_ = 0;
+};
+
+// ------------------------------- Server -------------------------------
+
+Server::Server() = default;
+Server::~Server() { stop(); }
+
+void Server::postEvent(ServerEvent&& ev) {
+    HWND h = nullptr;
+    { std::lock_guard<std::mutex> lk(notifyMx_); h = notify_; }
+    if (h) {
+        auto* p = new ServerEvent(std::move(ev));
+        if (!PostMessageW(h, kMsgServerEvent, 0, reinterpret_cast<LPARAM>(p))) delete p;
+    }
+}
+
+void Server::log(int level, const std::wstring& text) {
+    appendLogFile(text);
+    ServerEvent ev;
+    ev.type = ServerEventType::Log;
+    ev.level = level;
+    ev.text = text;
+    postEvent(std::move(ev));
+}
+
+void Server::releaseSlot() { slotBusy_ = false; }
+
+void Server::setPassword(const std::string& password) {
+    std::lock_guard<std::mutex> lk(passwordMx_);
+    password_ = password;
+}
+
+bool Server::start(const ServerOptions& opt, HWND notify, std::wstring& err) {
+    if (running_.load()) { err = L"O servidor já está ativo."; return false; }
+    opt_ = opt;
+    opt_.fps = std::clamp(opt_.fps, 5, 60);
+    requireApproval_ = opt_.requireApproval;
+    { std::lock_guard<std::mutex> lk(passwordMx_); password_ = opt_.password; }
+    {
+        std::lock_guard<std::mutex> lk(targetsMx_);
+        auto monitors = enumerateMonitors();
+        int cfg = opt.monitorConfig;
+        targets_ = buildCaptureTargets(monitors, cfg);
+        initialTarget_ = targetIndexForMonitorConfig(targets_, opt.monitorConfig);
+    }
+    SOCKET s = net::tcpListen(opt_.port, err);
+    if (s == INVALID_SOCKET) {
+        log(3, L"Não foi possível iniciar o servidor: " + err);
+        return false;
+    }
+    { std::lock_guard<std::mutex> lk(notifyMx_); notify_ = notify; }
+    listen_ = s;
+    slotBusy_ = false;
+    {
+        std::lock_guard<std::mutex> lk(activeMx_);
+        active_.reset();
+    }
+    running_ = true;
+    SetThreadExecutionState(ES_CONTINUOUS | ES_SYSTEM_REQUIRED | ES_DISPLAY_REQUIRED);
+    timeBeginPeriod(1); // 1 ms timer resolution for accurate frame pacing in the capture loop
+    acceptThread_ = std::thread([this] { acceptLoop(); });
+    log(1, L"Servidor ativo na porta " + std::to_wstring(opt_.port) + L".");
+    return true;
+}
+
+void Server::stop() {
+    if (!running_.load() && !acceptThread_.joinable()) {
+        { std::lock_guard<std::mutex> lk(notifyMx_); notify_ = nullptr; }
+        return;
+    }
+    running_ = false;
+    if (acceptThread_.joinable()) acceptThread_.join();
+    if (listen_ != INVALID_SOCKET) {
+        closesocket(listen_);
+        listen_ = INVALID_SOCKET;
+    }
+    std::shared_ptr<Session> s;
+    { std::lock_guard<std::mutex> lk(activeMx_); s = active_; }
+    {
+        std::lock_guard<std::mutex> lk(activeMx_);
+        for (SOCKET ps : pendingSockets_) ::shutdown(ps, SD_BOTH);
+    }
+    if (s) s->requestStop(L"Servidor encerrado.");
+    {
+        std::unique_lock<std::mutex> lk(activeMx_);
+        activeCv_.wait_for(lk, std::chrono::seconds(8), [this] { return !active_ && pending_ == 0; });
+    }
+    SetThreadExecutionState(ES_CONTINUOUS);
+    timeEndPeriod(1);
+    log(0, L"Servidor parado.");
+    { std::lock_guard<std::mutex> lk(notifyMx_); notify_ = nullptr; }
+}
+
+void Server::acceptLoop() {
+    while (running_.load()) {
+        fd_set rf;
+        FD_ZERO(&rf);
+        FD_SET(listen_, &rf);
+        timeval tv{};
+        tv.tv_sec = 0;
+        tv.tv_usec = 200000;
+        int sel = select(0, &rf, nullptr, nullptr, &tv);
+        if (!running_.load()) break;
+        if (sel <= 0) continue;
+        if (!FD_ISSET(listen_, &rf)) continue;
+        sockaddr_in addr{};
+        int alen = sizeof(addr);
+        SOCKET c = accept(listen_, reinterpret_cast<sockaddr*>(&addr), &alen);
+        if (c == INVALID_SOCKET) continue;
+        net::setNoDelay(c, true);
+        {
+            std::lock_guard<std::mutex> lk(activeMx_);
+            pendingSockets_.push_back(c);
+            ++pending_;
+        }
+        std::thread([this, c, addr] { handleConnection(c, addr); }).detach();
+    }
+}
+
+void Server::handleConnection(SOCKET sock, sockaddr_in addr) {
+    const std::string ip = net::sockaddrIp(addr);
+    struct PendingGuard {
+        Server* srv;
+        SOCKET sock;
+        ~PendingGuard() {
+            std::lock_guard<std::mutex> lk(srv->activeMx_);
+            auto& v = srv->pendingSockets_;
+            v.erase(std::remove(v.begin(), v.end(), sock), v.end());
+            if (srv->pending_ > 0) --srv->pending_;
+            srv->activeCv_.notify_all();
+        }
+    } pendingGuard{ this, sock };
+
+    struct SlotGuard {
+        Server* srv;
+        bool held = false;
+        ~SlotGuard() { if (held) srv->releaseSlot(); }
+    } slotGuard{ this, false };
+
+    auto closeNow = [&]() {
+        ::shutdown(sock, SD_BOTH);
+        closesocket(sock);
+    };
+    auto writeU16 = [](uint8_t* p, uint16_t v) { p[0] = uint8_t(v); p[1] = uint8_t(v >> 8); };
+    auto writeU32 = [](uint8_t* p, uint32_t v) { for (int i = 0; i < 4; ++i) p[i] = uint8_t(v >> (i * 8)); };
+
+    net::setTimeouts(sock, kHandshakeTimeoutMs, kHandshakeTimeoutMs);
+    net::enableKeepAlive(sock, 10000, 2000);
+
+    uint8_t chello[proto::kCHelloSize];
+    if (!net::recvAll(sock, chello, sizeof(chello))) { closeNow(); return; }
+    uint32_t magic = uint32_t(chello[0]) | (uint32_t(chello[1]) << 8) | (uint32_t(chello[2]) << 16) | (uint32_t(chello[3]) << 24);
+    uint16_t version = uint16_t(chello[4]) | (uint16_t(chello[5]) << 8);
+    auto sendSHeader = [&](uint16_t status, const uint8_t nonce[32]) {
+        uint8_t buf[proto::kSHeaderSize] = {};
+        writeU32(buf, proto::kMagic);
+        writeU16(buf + 4, proto::kVersion);
+        writeU16(buf + 6, status);
+        if (nonce) memcpy(buf + 8, nonce, 32);
+        net::sendAll(sock, buf, sizeof(buf));
+    };
+    if (magic != proto::kMagic || version != proto::kVersion) {
+        sendSHeader(proto::HS_BAD_VERSION, nullptr);
+        closeNow();
+        return;
+    }
+    if (!running_.load()) { closeNow(); return; }
+    if (slotBusy_.exchange(true)) {
+        sendSHeader(proto::HS_BUSY, nullptr);
+        closeNow();
+        return;
+    }
+    slotGuard.held = true;
+
+    uint64_t waitMs = 0;
+    if (isLocked(ip, waitMs)) {
+        sendSHeader(proto::HS_LOCKED, nullptr);
+        log(2, L"Conexão de " + wide(ip) + L" bloqueada temporariamente (muitas tentativas de senha).");
+        closeNow();
+        return;
+    }
+
+    uint8_t snonce[32];
+    crypto::randomBytes(snonce, sizeof(snonce));
+    sendSHeader(proto::HS_OK, snonce);
+
+    net::HandshakeKeys hk;
+    const uint8_t* cnonce = chello + 8;
+    std::string currentPassword;
+    { std::lock_guard<std::mutex> lk(passwordMx_); currentPassword = password_; }
+    net::deriveHandshakeKeys(currentPassword, cnonce, snonce, hk);
+
+    uint8_t cproof[proto::kProofSize];
+    if (!net::recvAll(sock, cproof, sizeof(cproof))) { closeNow(); return; }
+    uint8_t reply[proto::kAuthReplySize] = {};
+    if (!crypto::constantTimeEqual(cproof, hk.clientProof, 32)) {
+        reply[0] = 0;
+        net::sendAll(sock, reply, sizeof(reply));
+        int attempt = 0;
+        {
+            std::lock_guard<std::mutex> lk(lockMx_);
+            auto& f = failures_[ip];
+            uint64_t now = net::nowMs();
+            if (now >= f.until) { if (f.until != 0) f.fails = 0; }
+            ++f.fails;
+            attempt = f.fails;
+            if (f.fails >= 5) { f.until = now + 30000; f.fails = 0; attempt = 5; }
+        }
+        if (attempt >= 5) log(2, L"Senha incorreta de " + wide(ip) + L". IP bloqueado por 30 segundos.");
+        else log(2, L"Senha incorreta de " + wide(ip) + L" (tentativa " + std::to_wstring(attempt) + L" de 5).");
+        Sleep(200);
+        closeNow();
+        return;
+    }
+    clearFailures(ip);
+    reply[0] = 1;
+    memcpy(reply + 1, hk.serverProof, 32);
+    if (!net::sendAll(sock, reply, sizeof(reply))) { closeNow(); return; }
+
+    net::EncryptedChannel ch;
+    ch.attach(sock);
+    if (!ch.setKeys(hk.encS2C, hk.nonceS2C, hk.encC2S, hk.nonceC2S)) { closeNow(); return; }
+    net::setTimeouts(sock, kHandshakeTimeoutMs, kHandshakeTimeoutMs);
+
+    uint16_t msgType = 0;
+    std::vector<uint8_t> payload;
+    if (!ch.recvMsg(msgType, payload) || msgType != proto::MSG_CLIENT_HELLO) { closeNow(); return; }
+    std::string nameUtf8;
+    {
+        net::ByteReader r(payload);
+        uint32_t ver = 0;
+        if (!r.str(nameUtf8, 128) || !r.u32(ver)) nameUtf8 = "Cliente";
+    }
+    std::string clientName = nameUtf8.empty() ? "Cliente" : nameUtf8;
+
+    if (requireApproval_.load()) {
+        std::wstring prompt = L"LinceDesk — pedido de acesso remoto\n\n"
+                              L"O computador \"" + wide(clientName) + L"\" (" + wide(ip) + L")\n"
+                              L"quer controlar este computador.\n\nPermitir a conexão?";
+        int res = MessageBoxW(nullptr, prompt.c_str(), L"LinceDesk — autorizar conexão",
+                              MB_YESNO | MB_ICONQUESTION | MB_DEFBUTTON1 | MB_TOPMOST | MB_SETFOREGROUND);
+        if (res != IDYES) {
+            std::string refusal = "Conexão recusada pelo computador remoto.";
+            ch.sendMsg(proto::MSG_DISCONNECT, reinterpret_cast<const uint8_t*>(refusal.data()), uint32_t(refusal.size()));
+            log(2, L"Conexão de \"" + wide(clientName) + L"\" (" + wide(ip) + L") recusada pelo usuário.");
+            closeNow();
+            return;
+        }
+    }
+    if (!running_.load()) { closeNow(); return; }
+
+    std::vector<CaptureTarget> targets;
+    int initialTarget = 0;
+    {
+        std::lock_guard<std::mutex> lk(targetsMx_);
+        targets = targets_;
+        initialTarget = initialTarget_;
+    }
+    auto session = std::make_shared<Session>(this, sock, ip, clientName, hk, targets, initialTarget, opt_.fps);
+    {
+        std::lock_guard<std::mutex> lk(activeMx_);
+        active_ = session;
+    }
+    slotGuard.held = false; // slot is owned by the session now and released in onSessionEnded()
+
+    bool started = session->begin();
+    if (started) {
+        ServerEvent ev;
+        ev.type = ServerEventType::SessionStarted;
+        ev.text = wide(clientName) + L" (" + wide(ip) + L")";
+        ev.detail = wide(ip);
+        postEvent(std::move(ev));
+        log(1, L"Cliente conectado: " + wide(clientName) + L" (" + wide(ip) + L").");
+    }
+    session->run();
+    // ~session closes the socket (destructor of the local shared_ptr is last), then ~PendingGuard removes it from pendingSockets_.
+}
+
+void Server::onSessionEnded(Session* s) {
+    std::wstring label = s->clientName() + L" (" + wide(s->clientIp()) + L")";
+    std::wstring reason = s->stopReason();
+    {
+        std::lock_guard<std::mutex> lk(activeMx_);
+        if (active_.get() == s) active_.reset();
+        slotBusy_ = false;
+    }
+    activeCv_.notify_all();
+    ServerEvent ev;
+    ev.type = ServerEventType::SessionEnded;
+    ev.text = label;
+    ev.detail = reason;
+    postEvent(std::move(ev));
+    log(0, L"Sessão encerrada com " + label + L": " + reason);
+}
+
+bool Server::isLocked(const std::string& ip, uint64_t& waitMs) {
+    std::lock_guard<std::mutex> lk(lockMx_);
+    auto it = failures_.find(ip);
+    if (it == failures_.end()) return false;
+    uint64_t now = net::nowMs();
+    if (it->second.until > now) { waitMs = it->second.until - now; return true; }
+    return false;
+}
+
+void Server::recordFailure(const std::string& ip) {
+    std::lock_guard<std::mutex> lk(lockMx_);
+    auto& f = failures_[ip];
+    ++f.fails;
+    if (f.fails >= 5) { f.until = net::nowMs() + 30000; f.fails = 0; }
+}
+
+void Server::clearFailures(const std::string& ip) {
+    std::lock_guard<std::mutex> lk(lockMx_);
+    failures_.erase(ip);
+}
+
+std::shared_ptr<Session> Server::activeSession() const {
+    std::lock_guard<std::mutex> lk(activeMx_);
+    return active_;
+}
+
+bool Server::hasClient() const { return activeSession() != nullptr; }
+
+std::wstring Server::clientName() const {
+    auto s = activeSession();
+    return s ? s->clientName() : L"";
+}
+
+std::wstring Server::clientIp() const {
+    auto s = activeSession();
+    return s ? wide(s->clientIp()) : L"";
+}
+
+int Server::latencyMs() const {
+    auto s = activeSession();
+    return s ? s->latencyMs() : -1;
+}
+
+uint64_t Server::sessionStartMs() const {
+    auto s = activeSession();
+    return s ? s->startMs() : 0;
+}
+
+int Server::currentTarget() const {
+    auto s = activeSession();
+    return s ? s->targetIndex() : -1;
+}
+
+uint32_t Server::sessionTargetsCount() const {
+    auto s = activeSession();
+    return s ? uint32_t(s->targets().size()) : 0;
+}
+
+std::wstring Server::sessionTargetLabel(int idx) const {
+    auto s = activeSession();
+    if (!s || idx < 0 || idx >= int(s->targets().size())) return L"";
+    return s->targets()[idx].label;
+}
+
+bool Server::sendClipboardUtf8(const std::string& text) {
+    auto s = activeSession();
+    return s ? s->sendClipboardUtf8(text) : false;
+}
+
+bool Server::queueOutgoingFile(const std::wstring& path, std::wstring& err) {
+    auto s = activeSession();
+    if (!s) { err = L"Sem cliente conectado."; return false; }
+    return s->queueOutgoingFile(path, err);
+}
+
+void Server::disconnectActive(const std::wstring& reason) {
+    auto s = activeSession();
+    if (s) s->requestStop(reason);
+}
+
+std::vector<CaptureTarget> Server::targetsCopy() const {
+    std::lock_guard<std::mutex> lk(targetsMx_);
+    return targets_;
+}

@@ -1,0 +1,130 @@
+# LinceDesk
+
+Acesso remoto de tela **em C++ nativo para Windows**, feito para redes locais (LAN): rápido, sem nuvem, sem licença paga e **sem sessão RDP**.
+
+O LinceDesk espelha a tela física de um computador da rede e envia mouse/teclado por um canal criptografado. O software que você usa continua rodando normalmente na sessão local do computador de origem — o LinceDesk não cria sessão de Área de Trabalho Remota (RDP), não instala driver de vídeo virtual e não altera a topologia de monitores.
+
+## Por que acesso remoto sem RDP?
+
+Alguns aplicativos com licenciamento vinculado ao computador ou à sessão local podem entrar em modo de avaliação (*trial*) quando executados dentro de uma sessão RDP do Windows. O LinceDesk evita esse cenário porque não usa RDP em nenhum momento: ele apenas captura a tela da sessão física e injeta mouse/teclado localmente.
+
+Se um aplicativo licenciado localmente abrir em modo de avaliação, verifique:
+
+- O LinceDesk está aberto **diretamente no computador** (sessão física), e não foi iniciado a partir de uma sessão RDP?
+- A sessão do computador está desbloqueada e com usuário logado?
+- Não há uma sessão RDP ativa ou desconectada desse computador?
+- Em computadores com duas GPUs, a captura por DXGI está funcionando (veja *Desempenho e diagnóstico*)?
+
+O LinceDesk detecta quando foi iniciado dentro de uma sessão RDP/fora do console físico e mostra um aviso na tela inicial.
+
+## Recursos
+
+- **Host + cliente no mesmo executável**: aba *Este computador* (servidor) e *Acessar computador* (cliente).
+- **Captura DXGI Desktop Duplication** com fallback automático para **GDI BitBlt**; tenta todos os adaptadores que expõem a tela e volta a tentar DXGI periodicamente se cair para GDI.
+- **Vídeo por blocos 64×64**: apenas regiões alteradas são enviadas, comprimidas com **LZ4** (codificação paralela em até 4 threads em quadros com muitas regiões alteradas).
+- **Ritmo de quadros configurável**: 15, 24, 30 ou 60 fps (padrão 60 fps), com temporização em microssegundos para não haver deriva contra telas de 60 Hz.
+- **Cliente rápido**: escalonamento por software com **AVX2** (média por área ao reduzir, bilinear ao ampliar) + SSE4.1/fallback escalar, em até 4 threads; barras de ferramentas e status em cache; buffer de quadro com snapshots imutáveis (o thread de recepção nunca espera a pintura).
+- **Mouse e teclado completos**: botões, roda, botões laterais, teclas modificadoras e atalhos (`Alt+Tab`, tecla Windows etc.) capturados por hook de teclado.
+- **Atalhos locais no visualizador**: `F11` tela cheia, `Esc` sai da tela cheia, `Ctrl+Alt+End` envia `Ctrl+Alt+Del` ao host.
+- **Criptografia AES-256-GCM** via Windows CNG/BCrypt (acelerada por AES-NI) em cada registro, com nonce e AAD por sequência; autenticação mútua com **PBKDF2-HMAC-SHA256** (120.000 iterações).
+- **Proteções do host**: senha aleatória de 12 caracteres (protegida com DPAPI no disco; alterar a senha em execução passa a valer imediatamente), bloqueio temporário após 5 tentativas erradas, confirmação opcional de cada conexão e bloqueio de teclado/mouse locais durante a sessão (saída de emergência: `Ctrl+Alt+F12`).
+- **Área de transferência**: sincronização de texto nos dois sentidos.
+- **Transferência de arquivos** nos dois sentidos, com progresso em `Downloads\LinceDesk`; no visualizador também é possível arrastar e soltar arquivos.
+- **Múltiplos monitores**: o host escolhe a tela monitorada e o cliente pode alternar entre elas na barra de ferramentas. *Todos os monitores* usa captura GDI (uma duplicação DXGI por monitor está no roadmap).
+- **Bandeja do sistema**, início automático do servidor, liberação de firewall com um clique (UAC) e opção de reiniciar como administrador.
+- **Sem dependências em tempo de execução**: executável único, estático (~1,7 MB).
+
+## Como usar
+
+1. No **computador de origem** (onde está o software licenciado), faça logon físico normalmente, deixe a sessão desbloqueada e abra `LinceDesk.exe`.
+2. Confira se a janela **Este computador** **não** mostra o aviso amarelo de sessão RDP. Copie o endereço IP, a porta (padrão `47890`) e a senha.
+3. No **outro computador** da mesma rede, abra `LinceDesk.exe`, vá em **Acessar computador**, informe endereço, porta e senha e clique em **Conectar**.
+4. Use o computador remoto normalmente. O visualizador captura o teclado quando está em foco; clique na imagem para focar.
+5. Se o Firewall do Windows perguntar, permita o acesso. O botão **Liberar firewall** cria a regra de entrada automaticamente (requer administrador).
+
+Dicas:
+
+- Fechar a janela do host (X) minimiza para a bandeja enquanto o servidor está ativo. Para encerrar de verdade, use o menu da bandeja → **Sair**.
+- **Gerar nova** troca a senha na hora, sem reiniciar o servidor.
+- Na janela remota: `F11` alterna tela cheia, `Ctrl+Alt+End` envia `Ctrl+Alt+Del`, **Enviar** (ou arrastar arquivos) transfere arquivos.
+
+## Atualizações
+
+As atualizações são **manuais**: baixe o novo `LinceDesk.exe` na página de releases (<https://github.com/ricardohdev/LinceDesk/releases>), confira o SHA-256 publicado (`LinceDesk.exe.sha256`), feche o LinceDesk, substitua o executável e abra novamente. O LinceDesk não se auto-atualiza e não faz download de executáveis.
+
+Atualize os dois computadores para a mesma versão, pois o protocolo pode mudar entre versões.
+
+## Antivírus e falsos positivos
+
+Ferramentas de acesso remoto não assinadas digitalmente são frequentemente sinalizadas por heurística de machine learning — por exemplo `Trojan:Win32/Wacatac.C!ml` no Microsoft Defender — porque capturam a tela, usam hooks de teclado/mouse e abrem conexão de rede.
+
+- O binário é compilado diretamente deste código público; confira o SHA-256 publicado no release (`LinceDesk.exe.sha256`).
+- Se o seu antivírus bloquear, verifique o hash, relate o falso positivo à Microsoft em <https://www.microsoft.com/en-us/wdsi/filesubmission> ou adicione uma exclusão apenas da pasta do LinceDesk.
+- A solução definitiva é a assinatura Authenticode do executável.
+
+## Desempenho e diagnóstico
+
+- Defina a taxa em **Opções → Taxa de quadros** (15/24/30/60). A taxa efetiva aparece na barra de status do visualizador (quadros renderizados por segundo).
+- O log fica em `%APPDATA%\LinceDesk\lince.log` e registra qual backend de captura está em uso (`DXGI Desktop Duplication` ou `GDI BitBlt` com o motivo).
+- **Notebooks com duas GPUs**: se a captura cair para GDI com erro de duplicação não suportada, experimente forçar o `LinceDesk.exe` para a **GPU integrada** em *Configurações → Sistema → Tela → Elementos gráficos* (ou no painel da GPU). O LinceDesk não precisa da GPU dedicada: ele só usa a GPU para capturar a saída de vídeo e copia o quadro para a memória.
+- Para medir o pipeline, execute com a variável de ambiente `LINCEDESK_PROFILE=1`; o log passa a registrar `[perfil]` (host: captura, diff, codificação+envio, fps) e `[cliente]` (fps recebidos/renderizados, tempo de pintura e de escalonamento).
+- Em redes Wi-Fi lentas, movimentos de tela inteira (pan/zoom) podem saturar o link; para uso intenso, prefira cabo Gigabit.
+
+## Segurança
+
+- Handshake sem chave (`LNC1`, versão 2): nonces de 32 bytes do cliente e do servidor.
+- `master = PBKDF2-HMAC-SHA256(senha, "LinceDesk/v2" || nonce_cliente || nonce_servidor, 120000)`.
+- Provas mútuas: `HMAC-SHA256(master, "client-proof"/"server-proof" || nonces)`.
+- Chaves AES-256 independentes por direção (`c2s-key`, `s2c-key`) e prefixos de nonce de 4 bytes.
+- Registro: `[len u32][tipo u16][flags u16][ciphertext][tag 16]`; nonce = prefixo(4) || sequência(8) e AAD = cabeçalho(8) || sequência(8).
+- Senha do host e senha de cliente opcional são gravadas com DPAPI (`CryptProtectData`) em `%APPDATA%\LinceDesk\config.ini`.
+- Bloqueio de 30 s após 5 tentativas de senha erradas por IP.
+
+> As primitivas são padrão e o AES-GCM é executado pelo CNG do Windows, mas o protocolo não passou por auditoria externa. Para exposição direta à internet, use uma VPN.
+
+## Compilar
+
+Requisitos: Windows 10/11 x64 e MinGW-w64 com C++20 (recomendado: [w64devkit](https://github.com/skeeto/w64devkit/releases)).
+
+```bat
+build.bat
+```
+
+O executável é gerado em `dist\LinceDesk.exe`. Com GNU Make disponível:
+
+```bash
+make          # gera dist/LinceDesk.exe
+make test     # testes de núcleo/criptografia e integração ponta a ponta
+```
+
+## Estrutura
+
+| Arquivo | Função |
+|---|---|
+| `src/main.cpp` | Entrada WinMain, loop de mensagens, inicialização GDI+/Winsock |
+| `src/launcher.*` | Interface do host e do cliente, bandeja |
+| `src/viewer.*` | Janela remota, mouse/teclado, clipboard, arquivos, tela cheia, barras em cache |
+| `src/server.*` | Servidor TCP, sessão, captura, diff por tiles, LZ4 paralelo, transferências |
+| `src/client.*` | Cliente TCP, handshake, snapshots de quadro, arquivos |
+| `src/capture.*` | Enumeração de monitores, captura DXGI Desktop Duplication + fallback GDI |
+| `src/scaler.*` | Redimensionamento BGRA rápido (área/bilinear, AVX2/SSE4.1, até 4 threads) |
+| `src/codec.*` | LZ4 block e hash de tiles |
+| `src/crypto.*` | SHA-256, HMAC, PBKDF2, ChaCha20 (legado dos testes), aleatoriedade |
+| `src/net.*` | Sockets, serialização, canal AES-256-GCM (CNG) |
+| `src/input.*` | Injeção SendInput, SendSAS e bloqueio de entrada local |
+| `src/ui_theme.*` | Tema, desenho GDI+, clipboard, diálogo de arquivo, firewall |
+| `tests/` | Testes de criptografia/codec e integração fim a fim |
+
+## Limitações conhecidas / roadmap
+
+- [ ] Captura H.264 por hardware (Media Foundation) para movimento de tela inteira em Wi-Fi/rede 100 Mbps.
+- [ ] Apresentação por Direct3D 11 (swapchain flip) no visualizador.
+- [ ] Duplicação DXGI por monitor para o modo *Todos os monitores*.
+- [ ] Repasse de regiões sujas do DXGI (`GetFrameDirtyRects`) para evitar recalcular hash de toda a tela.
+- [ ] Captura da tela de bloqueio/desktop seguro (UAC) não é suportada; o host precisa estar desbloqueado.
+- [ ] `Ctrl+Alt+Del` usa `SendSAS` e pode ser limitado por política do Windows.
+- [ ] Sessão única por host, apenas IPv4/LAN (sem NAT traversal), sem áudio/chat/pastas.
+
+## Licença
+
+MIT — veja [LICENSE](LICENSE).

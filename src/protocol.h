@@ -1,0 +1,84 @@
+#pragma once
+#include <cstdint>
+
+namespace proto {
+constexpr uint32_t kMagic = 0x31434E4Cu; // bytes "LNC1"
+constexpr uint16_t kVersion = 2; // v2: AES-256-GCM records + 8-byte record header
+constexpr uint16_t kDefaultPort = 47890;
+constexpr uint32_t kPbkdf2Iterations = 120000;
+constexpr uint32_t kMaxRecord = 64u * 1024u * 1024u;
+constexpr int kTileSize = 64;
+constexpr uint32_t kFileChunk = 64u * 1024u;
+constexpr uint32_t kMaxClipboard = 4u * 1024u * 1024u;
+
+// Plaintext handshake sizes (bytes).
+constexpr int kCHelloSize = 40;  // magic(4) version(2) flags(2) clientNonce(32)
+constexpr int kSHeaderSize = 40;  // magic(4) version(2) status(2) serverNonce(32)
+constexpr int kProofSize = 32;
+constexpr int kAuthReplySize = 33; // ok(1) serverProof(32)
+
+enum HandshakeStatus : uint16_t {
+    HS_OK = 0,
+    HS_BAD_VERSION = 1,
+    HS_BUSY = 2,
+    HS_LOCKED = 3,
+    HS_UNAVAILABLE = 4,
+};
+
+// Message types carried inside the encrypted channel.
+enum MsgType : uint16_t {
+    MSG_CLIENT_HELLO = 1,   // C->S : name string, version
+    MSG_SESSION_INFO = 2,   // S->C : hostName, targets, currentTarget, fps, flags
+    MSG_REQUEST_TARGET = 3, // C->S : u16 targetIndex
+    MSG_VIDEO_FRAME = 4,    // S->C
+    MSG_MOUSE = 5,          // C->S
+    MSG_KEY = 6,            // C->S
+    MSG_CLIPBOARD = 7,      // both : text blob (UTF-8)
+    MSG_FILE_OFFER = 8,     // both
+    MSG_FILE_ACCEPT = 9,    // both
+    MSG_FILE_CHUNK = 10,    // both
+    MSG_FILE_END = 11,      // both
+    MSG_PING = 12,
+    MSG_PONG = 13,
+    MSG_SAS = 14,           // C->S : Ctrl+Alt+Del
+    MSG_DISCONNECT = 15,    // both
+    MSG_NOTIFY = 16,        // S->C : toast text
+};
+
+enum MouseAction : uint8_t {
+    MOUSE_MOVE = 0,
+    MOUSE_DOWN = 1,
+    MOUSE_UP = 2,
+    MOUSE_WHEEL = 3,
+    MOUSE_HWHEEL = 4,
+};
+
+enum MouseButton : uint8_t {
+    BTN_LEFT = 0,
+    BTN_RIGHT = 1,
+    BTN_MIDDLE = 2,
+    BTN_X1 = 3,
+    BTN_X2 = 4,
+};
+
+enum KeyFlags : uint32_t {
+    KEY_DOWN = 1,
+    KEY_EXTENDED = 2,
+};
+
+enum TileCodec : uint8_t {
+    TILE_RAW = 0,
+    TILE_LZ4 = 1,
+};
+
+enum FrameFlags : uint8_t {
+    FF_FULL = 1,
+};
+
+// Feature flags in SESSION_INFO.
+enum SessionFlags : uint32_t {
+    SF_CLIPBOARD = 1,
+    SF_FILES = 2,
+};
+
+} // namespace proto

@@ -1,0 +1,265 @@
+#include "../src/net.h"
+#include "../src/server.h"
+#include "../src/client.h"
+#include "../src/common.h"
+#include <atomic>
+#include <chrono>
+#include <condition_variable>
+#include <cstdio>
+#include <cstring>
+#include <fstream>
+#include <filesystem>
+#include <map>
+#include <mutex>
+#include <thread>
+#include <vector>
+
+static std::mutex gEvMx;
+static std::vector<ServerEvent> gEvents;
+static std::atomic<int> gIncomingClipboard{0};
+static std::wstring gClipboardText;
+
+static LRESULT CALLBACK testWndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
+    if (m == kMsgServerEvent) {
+        auto* ev = reinterpret_cast<ServerEvent*>(l);
+        {
+            std::lock_guard<std::mutex> lk(gEvMx);
+            gEvents.push_back(*ev);
+        }
+        delete ev;
+        return 0;
+    }
+    return DefWindowProcW(h, m, w, l);
+}
+
+static void pump() {
+    MSG msg;
+    while (PeekMessageW(&msg, nullptr, 0, 0, PM_REMOVE)) {
+        TranslateMessage(&msg);
+        DispatchMessageW(&msg);
+    }
+}
+
+template <typename F>
+static bool waitFor(F pred, int timeoutMs) {
+    auto end = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeoutMs);
+    while (std::chrono::steady_clock::now() < end) {
+        pump();
+        if (pred()) return true;
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
+    pump();
+    return pred();
+}
+
+static std::vector<ServerEvent> eventsSnapshot() {
+    std::lock_guard<std::mutex> lk(gEvMx);
+    return gEvents;
+}
+
+static std::wstring makeTempFile(const std::wstring& name, size_t size) {
+    std::wstring path = getAppDataDir() + L"\\" + name;
+    std::ofstream f(std::filesystem::path(path), std::ios::binary | std::ios::trunc);
+    uint32_t x = 123456789;
+    std::vector<char> buf(size);
+    for (size_t i = 0; i < size; ++i) { x = x * 1664525u + 1013904223u; buf[i] = char(x >> 24); }
+    f.write(buf.data(), buf.size());
+    return path;
+}
+
+static uint64_t fileSize(const std::wstring& path) {
+    WIN32_FILE_ATTRIBUTE_DATA fad{};
+    if (!GetFileAttributesExW(path.c_str(), GetFileExInfoStandard, &fad)) return UINT64_MAX;
+    return (uint64_t(fad.nFileSizeHigh) << 32) | fad.nFileSizeLow;
+}
+
+int main() {
+    net::init();
+
+    WNDCLASSW wc{};
+    wc.lpfnWndProc = testWndProc;
+    wc.hInstance = GetModuleHandleW(nullptr);
+    wc.lpszClassName = L"LinceDeskTestSink";
+    RegisterClassW(&wc);
+    HWND sink = CreateWindowExW(0, wc.lpszClassName, L"", 0, 0, 0, 0, 0, HWND_MESSAGE, nullptr, wc.hInstance, nullptr);
+
+    int failures = 0;
+    auto expect = [&](bool cond, const char* what) {
+        if (cond) printf("[OK] %s\n", what);
+        else { printf("[FAIL] %s\n", what); ++failures; }
+    };
+
+    Server server;
+    ServerOptions opt;
+    opt.port = 47901;
+    opt.password = "senha-teste-123";
+    opt.fps = 30;
+    opt.monitorConfig = 0;
+    std::wstring err;
+    bool started = server.start(opt, sink, err);
+    expect(started, "server start");
+    if (!started) { printf("erro: %ls\n", err.c_str()); return 1; }
+
+    // Wrong password should fail.
+    {
+        ClientSession bad;
+        ClientSessionInfo info; std::wstring e;
+        bool ok = bad.connectTo("127.0.0.1", 47901, "senha-errada", info, e);
+        expect(!ok, "wrong password rejected");
+        printf("      motivo: %ls\n", e.c_str());
+        Sleep(350); // the server keeps the slot briefly after a failed auth (anti brute-force delay)
+    }
+
+    // Connect for real.
+    auto client = std::make_shared<ClientSession>();
+    ClientSessionInfo info; std::wstring cerr;
+    bool cok = client->connectTo("127.0.0.1", 47901, "senha-teste-123", info, cerr);
+    expect(cok, "client connect + auth");
+    if (!cok) { printf("erro: %ls\n", cerr.c_str()); server.stop(); return 1; }
+    printf("      host=%ls, targets=%zu, current=%d, fps=%d, flags=%u\n", info.hostName.c_str(), info.targets.size(), info.currentTarget, info.fps, info.flags);
+    expect(!info.targets.empty(), "session info targets");
+
+    std::atomic<int> frames{0};
+    std::atomic<bool> remoteClosed{false};
+    std::wstring closedReason;
+    std::mutex cbMx;
+    std::vector<ClientTransferEvent> ctransfers;
+    std::wstring remoteClip; bool gotRemoteClip = false;
+
+    ClientCallbacks cbs;
+    cbs.onFrame = [&] { frames.fetch_add(1); };
+    cbs.onClipboard = [&](const std::wstring& t) { std::lock_guard<std::mutex> lk(cbMx); remoteClip = t; gotRemoteClip = true; };
+    cbs.onClosed = [&](const std::wstring& r) { std::lock_guard<std::mutex> lk(cbMx); closedReason = r; remoteClosed = true; };
+    cbs.onTransfer = [&](const ClientTransferEvent& ev) { std::lock_guard<std::mutex> lk(cbMx); ctransfers.push_back(ev); };
+    cbs.onNotice = [&](const std::wstring&) {};
+    client->start(cbs);
+
+    expect(waitFor([&] { return frames.load() > 0; }, 5000), "received video frames");
+    waitFor([&] { return frames.load() >= 10; }, 3000);
+    int fw = 0, fh = 0;
+    bool fs = client->frameSize(fw, fh);
+    printf("      frame %dx%d, frames=%d, fps=%.1f, rtt=%d ms, clientAlive=%d\n", fw, fh, frames.load(), client->fps(), client->latencyMs(), (int)client->isAlive());
+    for (auto& ev : eventsSnapshot()) printf("      [srv ev type=%d level=%d] %ls | %ls\n", (int)ev.type, ev.level, ev.text.c_str(), ev.detail.c_str());
+    expect(fs && fw > 0 && fh > 0, "frame buffer dimensions valid");
+
+    expect(waitFor([&] { return server.hasClient(); }, 1000), "server reports active client");
+    printf("      server sees client='%ls' ip='%ls'\n", server.clientName().c_str(), server.clientIp().c_str());
+
+    // Busy rejection while first client connected.
+    {
+        ClientSession second;
+        ClientSessionInfo i2; std::wstring e2;
+        bool ok = second.connectTo("127.0.0.1", 47901, "senha-teste-123", i2, e2);
+        expect(!ok, "second client rejected as busy");
+        printf("      motivo: %ls\n", e2.c_str());
+    }
+
+    // Clipboard host -> client.
+    expect(server.sendClipboardUtf8("Ola do servidor: acentuacao \xC3\xA7\xC3\xA3o"), "server send clipboard");
+    expect(waitFor([&] { std::lock_guard<std::mutex> lk(cbMx); return gotRemoteClip; }, 2000) && remoteClip == L"Ola do servidor: acentuacao ção", "client received clipboard");
+
+    // Clipboard client -> host (server event).
+    client->sendClipboardUtf8("Resposta do cliente ção");
+    bool gotClipEv = waitFor([&] {
+        for (auto& ev : eventsSnapshot()) if (ev.type == ServerEventType::IncomingClipboard && ev.text == L"Resposta do cliente ção") return true;
+        return false;
+    }, 2000);
+    expect(gotClipEv, "server received clipboard event");
+
+    // File client -> host.
+    std::wstring upPath = makeTempFile(L"lince_test_up.bin", 250000);
+    std::wstring upName = L"lince_test_up.bin";
+    {
+        // make unique source name to avoid colliding with earlier runs
+        upName = L"lince_test_up_" + std::to_wstring(GetTickCount64()) + L".bin";
+        std::wstring up2 = makeTempFile(upName, 250000);
+        DeleteFileW(upPath.c_str());
+        upPath = up2;
+    }
+    std::wstring sendErr;
+    bool sendOk = client->sendFile(upPath, sendErr);
+    expect(sendOk, "client sendFile offer");
+    std::wstring receivedPath;
+    bool upDone = waitFor([&] {
+        for (auto& ev : eventsSnapshot()) {
+            if (ev.type == ServerEventType::Transfer && ev.direction == 1 && ev.done && !ev.failed && ev.text == upName) {
+                receivedPath = ev.detail; return true;
+            }
+        }
+        return false;
+    }, 10000);
+    expect(upDone, "server received file complete");
+    if (upDone) {
+        printf("      arquivo salvo em: %ls\n", receivedPath.c_str());
+        expect(fileSize(receivedPath) == 250000, "received file size matches");
+        DeleteFileW(receivedPath.c_str());
+    }
+    DeleteFileW(upPath.c_str());
+
+    // File host -> client.
+    std::wstring downName = L"lince_test_down_" + std::to_wstring(GetTickCount64()) + L".bin";
+    std::wstring downPath = makeTempFile(downName, 180000);
+    std::wstring qerr;
+    bool qok = server.queueOutgoingFile(downPath, qerr);
+    expect(qok, "server queue outgoing file");
+    bool downDone = waitFor([&] {
+        std::lock_guard<std::mutex> lk(cbMx);
+        for (auto& ev : ctransfers) if (!ev.outgoing && ev.done && !ev.failed && ev.name == downName) return true;
+        return false;
+    }, 10000);
+    expect(downDone, "client received file complete");
+    if (!downDone) {
+        std::lock_guard<std::mutex> lk(cbMx);
+        for (auto& ev : ctransfers) printf("      [ctransfer] out=%d done=%d failed=%d rej=%d cur=%llu/%llu name=%ls text=%ls\n", (int)ev.outgoing, (int)ev.done, (int)ev.failed, (int)ev.rejected, (unsigned long long)ev.cur, (unsigned long long)ev.total, ev.name.c_str(), ev.text.c_str());
+    }
+    {
+        std::wstring expected = getReceivedDir() + L"\\" + downName;
+        printf("      esperado em: %ls (existe=%d, tam=%llu)\n", expected.c_str(), (int)(fileSize(expected) != UINT64_MAX), (unsigned long long)fileSize(expected));
+        expect(fileSize(expected) == 180000, "client saved file with correct size");
+        DeleteFileW(expected.c_str());
+    }
+    DeleteFileW(downPath.c_str());
+
+    // Server-initiated disconnect.
+    server.disconnectActive(L"Teste de encerramento");
+    bool closed = waitFor([&] { std::lock_guard<std::mutex> lk(cbMx); return remoteClosed.load(); }, 3000);
+    expect(closed, "client notified of server disconnect");
+    if (closed) printf("      motivo recebido: %ls\n", closedReason.c_str());
+    expect(closed && closedReason == L"Teste de encerramento", "disconnect reason delivered");
+    expect(waitFor([&] { return !server.hasClient(); }, 3000), "server session cleaned up");
+
+    // Password changed while the server is running must be applied immediately.
+    server.setPassword("senha-nova-456");
+    Sleep(400);
+    {
+        ClientSession oldPw;
+        ClientSessionInfo i2; std::wstring e2;
+        bool ok = oldPw.connectTo("127.0.0.1", 47901, "senha-teste-123", i2, e2);
+        expect(!ok, "old password rejected after change");
+        Sleep(350);
+        auto cNew = std::make_shared<ClientSession>();
+        ClientSessionInfo i3; std::wstring e3;
+        bool ok2 = cNew->connectTo("127.0.0.1", 47901, "senha-nova-456", i3, e3);
+        expect(ok2, "new password accepted immediately");
+        if (ok2) {
+            std::atomic<int> f2{0};
+            ClientCallbacks cb2;
+            cb2.onFrame = [&] { f2.fetch_add(1); };
+            cNew->start(cb2);
+            waitFor([&] { return f2.load() > 0; }, 3000);
+            server.disconnectActive(L"Fim do teste de senha");
+            waitFor([&] { return !server.hasClient(); }, 3000);
+            cNew->close();
+        } else {
+            printf("      motivo: %ls\n", e3.c_str());
+        }
+    }
+
+    client->close();
+    server.stop();
+    DestroyWindow(sink);
+    net::cleanup();
+
+    printf(failures == 0 ? "\nINTEGRACAO OK\n" : "\n%d FALHA(S)\n", failures);
+    return failures ? 1 : 0;
+}

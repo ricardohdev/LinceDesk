@@ -1,0 +1,24 @@
+# Build outputs
+build/
+build-noupdate/
+dist/
+*.o
+*.d
+*.exe
+*.res
+*.log
+test_build.txt
+test_err.txt
+
+# Local / IDE / OS
+.vscode/
+.idea/
+*.user
+Thumbs.db
+desktop.ini
+*.rdp
+build_err.txt
+
+# Runtime / secrets
+config.ini
+*.part

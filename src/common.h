@@ -1,0 +1,64 @@
+#pragma once
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#include <string>
+#include <vector>
+#include <cstdint>
+
+std::string utf8(const std::wstring& w);
+std::wstring wide(const std::string& s);
+std::wstring getExePath();
+std::wstring getExeDir();
+std::wstring getAppDataDir();
+std::wstring getReceivedDir();
+void appendLogFile(const std::wstring& line);
+std::string nowTimeStringUtf8();
+std::string getComputerNameUtf8();
+std::string getUserNameUtf8();
+std::string generatePassword(int len = 12);
+std::wstring formatBytes(uint64_t bytes);
+std::wstring formatDuration(uint64_t seconds);
+std::wstring formatClock();
+std::wstring sanitizeFileName(const std::wstring& name);
+
+std::string protectSecret(const std::string& plain);
+std::string unprotectSecret(const std::string& stored);
+
+struct Config {
+    int port = 47890;
+    int fps = 60;
+    int monitor = 0; // -1 = all monitors (GDI), 0 = primary monitor (DXGI when available)
+    bool requireApproval = false;
+    bool blockLocalInput = false;
+    bool autoStartServer = true;
+    bool rememberClientPassword = false;
+    std::string hostPassword;
+    std::string lastHost;
+    int lastPort = 47890;
+    std::string lastPassword; // plaintext in memory, DPAPI in file
+
+    void load();
+    void save() const;
+};
+
+struct NetAddress {
+    std::string ip;
+    std::wstring adapter;
+    bool preferred = false;
+};
+std::vector<NetAddress> getLocalIPv4Addresses();
+
+bool isRemoteSession();
+bool isConsoleSession();
+bool isAdmin();
+
+// Shows a UAC prompt, runs the command elevated, waits and returns exit code.
+bool runElevatedAndWait(const std::wstring& file, const std::wstring& params, DWORD& exitCode);
+bool restartAsAdmin();
+
+std::wstring exeVersionString();

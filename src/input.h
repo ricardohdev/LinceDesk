@@ -1,0 +1,23 @@
+#pragma once
+#include "events.h"
+#include <cstdint>
+#include <vector>
+
+namespace input {
+
+// Injects mouse input coming from the remote viewer. nx/ny are normalized (0..65535)
+// relative to target (the captured monitor / virtual desktop rectangle).
+bool injectMouse(uint8_t action, uint8_t button, int32_t wheelData, uint16_t nx, uint16_t ny, const RECT& target);
+
+// Injects a keyboard event on the host using SendInput.
+bool injectKey(uint16_t vk, uint16_t scan, uint32_t flags);
+
+// Sends Ctrl+Alt+Del via SendSAS when permitted by Windows policy.
+bool sendSas();
+
+// Local input blocking (low-level hooks). Must be installed/uninstalled on the UI thread.
+bool installInputBlocker(HWND notifyWindow);
+void uninstallInputBlocker();
+bool inputBlockerInstalled();
+
+} // namespace input

@@ -1,0 +1,41 @@
+CXX ?= g++
+WINDRES ?= windres
+CXXFLAGS ?= -std=c++20 -O2 -Wall -Wextra -Wno-unused-parameter -Wno-missing-field-initializers -DUNICODE -D_UNICODE -DWIN32_LEAN_AND_MEAN -DNOMINMAX -MMD -MP
+LDFLAGS_GUI = -mwindows -municode -static -static-libgcc -static-libstdc++ -s
+LIBS = -lws2_32 -lbcrypt -liphlpapi -lshlwapi -lole32 -luuid -lshell32 -ladvapi32 -luser32 -lgdi32 -lwtsapi32 -lcrypt32 -lcomctl32 -lcomdlg32 -lgdiplus -lwinmm -ld3d11 -ldxgi
+CORE_SRCS = src/common.cpp src/crypto.cpp src/codec.cpp src/net.cpp src/capture.cpp src/input.cpp
+SRCS = src/main.cpp src/launcher.cpp src/viewer.cpp src/ui_theme.cpp src/server.cpp src/client.cpp src/scaler.cpp $(CORE_SRCS)
+OBJS = $(patsubst src/%.cpp,build/%.o,$(SRCS))
+TEST_LIBS = -lws2_32 -lbcrypt -liphlpapi -lshlwapi -lole32 -luuid -lshell32 -ladvapi32 -luser32 -lgdi32 -lwtsapi32 -lcrypt32 -lwinmm -ld3d11 -ldxgi
+
+all: dist/LinceDesk.exe
+
+build:
+	mkdir -p build
+
+build/%.o: src/%.cpp | build
+	$(CXX) $(CXXFLAGS) -c $< -o $@
+
+build/app.res.o: src/app.rc src/app.manifest src/icon.ico | build
+	$(WINDRES) -I. src/app.rc -O coff -o $@
+
+dist/LinceDesk.exe: $(OBJS) build/app.res.o
+	mkdir -p dist
+	$(CXX) $(OBJS) build/app.res.o -o $@ $(LDFLAGS_GUI) $(LIBS)
+
+test: tests/test_core.exe tests/test_integration.exe
+	./tests/test_core.exe
+	./tests/test_integration.exe
+
+tests/test_core.exe: tests/test_core.cpp src/crypto.cpp src/codec.cpp src/net.cpp
+	$(CXX) $(CXXFLAGS) -static -static-libgcc -static-libstdc++ tests/test_core.cpp src/crypto.cpp src/codec.cpp src/net.cpp -o $@ -lws2_32 -lbcrypt
+
+tests/test_integration.exe: tests/test_integration.cpp src/server.cpp src/client.cpp $(CORE_SRCS)
+	$(CXX) $(CXXFLAGS) -static -static-libgcc -static-libstdc++ tests/test_integration.cpp src/server.cpp src/client.cpp $(CORE_SRCS) -o $@ $(TEST_LIBS)
+
+clean:
+	rm -rf build build-noupdate dist/LinceDesk.exe dist/LinceDesk-sem-atualizador.exe tests/test_core.exe tests/test_updater.exe tests/test_integration.exe
+
+-include $(OBJS:.o=.d)
+
+.PHONY: all test clean

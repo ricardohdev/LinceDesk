@@ -1,0 +1,133 @@
+#pragma once
+#include "net.h"
+#include "events.h"
+#include <atomic>
+#include <mutex>
+#include <condition_variable>
+#include <thread>
+#include <deque>
+#include <unordered_map>
+#include <functional>
+#include <string>
+#include <vector>
+#include <memory>
+
+struct ClientTarget {
+    std::wstring label;
+    RECT rect{};
+    int monitorIndex = 0;
+};
+
+struct ClientSessionInfo {
+    std::wstring hostName;
+    std::vector<ClientTarget> targets;
+    int currentTarget = 0;
+    int fps = 30;
+    uint32_t flags = 0;
+    int tileSize = 64;
+};
+
+struct ClientCallbacks {
+    std::function<void()> onFrame;
+    std::function<void(const std::wstring&)> onClipboard;
+    std::function<void(const std::wstring&)> onClosed;
+    std::function<void(const ClientTransferEvent&)> onTransfer;
+    std::function<void(const std::wstring&)> onNotice;
+};
+
+class ClientSession {
+public:
+    ClientSession();
+    ~ClientSession();
+    ClientSession(const ClientSession&) = delete;
+    ClientSession& operator=(const ClientSession&) = delete;
+
+    // Blocking connect + handshake. Does not start the receiver thread.
+    bool connectTo(const std::string& host, uint16_t port, const std::string& password,
+                   ClientSessionInfo& infoOut, std::wstring& err, int timeoutMs = 5000);
+
+    void start(ClientCallbacks callbacks);
+    void close();
+    bool isAlive() const { return alive_.load(); }
+    const ClientSessionInfo& info() const { return info_; }
+
+    // Outgoing controls (thread-safe).
+    void requestTarget(int idx);
+    void sendMouse(uint8_t action, uint8_t button, int32_t data, uint16_t nx, uint16_t ny);
+    void sendKey(uint16_t vk, uint16_t scan, uint32_t flags);
+    void sendClipboardUtf8(const std::string& text);
+    void sendSas();
+    bool sendFile(const std::wstring& path, std::wstring& err);
+
+    // Frame access: the receiver publishes an immutable snapshot; the UI never blocks the receive thread.
+    bool snapshotFrame(std::shared_ptr<const std::vector<uint8_t>>& data, int& w, int& h, int& target);
+    bool frameSize(int& w, int& h);
+    int currentTarget();
+    double fps() const { return fps_.load(); }
+    double mbps() const { return mbps_.load(); }
+    int latencyMs() const { return latencyMs_.load(); }
+
+private:
+    void rxLoop();
+    void senderLoop();
+    void handleMessage(uint16_t type, std::vector<uint8_t>& payload, bool& keepGoing);
+    bool applyFrame(std::vector<uint8_t>& payload);
+    std::wstring closeReason_;
+    void sendPingIfDue(bool force = false);
+    void sendTransferEvent(const ClientTransferEvent& ev);
+    void cleanupIncoming();
+    void finishFromRx(const std::wstring& reason, bool callClosed);
+
+    SOCKET sock_ = INVALID_SOCKET;
+    net::EncryptedChannel channel_;
+    ClientSessionInfo info_;
+    ClientCallbacks cb_;
+    std::atomic<bool> alive_{false};
+    std::atomic<bool> closing_{false};
+    std::atomic<bool> senderStop_{false};
+    std::thread rxThread_;
+    std::thread sendThread_;
+    std::mutex cbMx_;
+
+    // Frame buffer: rxFrame_ is written only by the receive thread; presentFrame_ is an immutable snapshot swapped under frameMx_.
+    std::mutex frameMx_;
+    std::shared_ptr<std::vector<uint8_t>> rxFrame_;
+    std::shared_ptr<std::vector<uint8_t>> presentFrame_;
+    int rxW_ = 0, rxH_ = 0; // rx thread only
+    int fw_ = 0, fh_ = 0;
+    int presentTarget_ = 0;
+    std::vector<uint8_t> tileBuf_;
+    std::atomic<int> frameTarget_{0};
+
+    // Stats.
+    std::atomic<double> fps_{0.0};
+    std::atomic<double> mbps_{0.0};
+    std::atomic<int> latencyMs_{-1};
+    uint64_t lastPingMs_ = 0;
+    uint64_t statWindowMs_ = 0;
+    uint32_t statFrames_ = 0;
+    uint64_t statBytes_ = 0;
+
+    // Files.
+    struct Incoming {
+        uint32_t id = 0;
+        std::wstring name, finalPath, partPath;
+        uint64_t size = 0, received = 0;
+        HANDLE file = INVALID_HANDLE_VALUE;
+        bool error = false;
+        uint64_t lastNotify = 0;
+    };
+    std::unordered_map<uint32_t, Incoming> incoming_;
+    struct OutJob {
+        uint32_t id = 0;
+        std::wstring path, name;
+        uint64_t size = 0;
+        std::atomic<int> accept{0}; // 0 pending, 1 accepted, 2 rejected
+    };
+    std::mutex outMx_;
+    std::condition_variable outCv_;
+    std::deque<std::shared_ptr<OutJob>> outQueue_;
+    std::atomic<uint32_t> nextFileId_{1};
+    void handleAccept(uint32_t id, uint8_t status);
+    void sendJob(const std::shared_ptr<OutJob>& job);
+};
