@@ -121,7 +121,7 @@ bool ClientSession::connectTo(const std::string& host, uint16_t port, const std:
         w.str(getComputerNameUtf8());
         w.u32(proto::kVersion);
         w.u32((h264::decoderAvailable() ? uint32_t(proto::CAP_H264) : 0u) | uint32_t(proto::CAP_CURSOR) | uint32_t(proto::CAP_FILE_ACK) |
-              uint32_t(proto::CAP_EXACT));
+              uint32_t(proto::CAP_EXACT) | uint32_t(proto::CAP_TILE_XOR));
         if (!channel_.sendMsg(proto::MSG_CLIENT_HELLO, w.vec())) return fail(L"Falha ao enviar o hello.");
     }
 
@@ -159,6 +159,7 @@ void ClientSession::start(ClientCallbacks callbacks) {
     statBytes_ = 0;
     fps_ = 0; mbps_ = 0; latencyMs_ = -1;
     lastPingMs_ = 0;
+    wifi_.begin(sock_);
     window_.enable((info_.flags & proto::SF_FILE_ACK) != 0);
     fileLane_.start([this](uint16_t type, std::vector<uint8_t>& p) { handleFileMessage(type, p); });
     rxThread_ = std::thread([this] { rxLoop(); });
@@ -173,6 +174,7 @@ void ClientSession::close() {
     outCv_.notify_all();
     if (rxThread_.joinable() && rxThread_.get_id() != std::this_thread::get_id()) rxThread_.join();
     if (sendThread_.joinable() && sendThread_.get_id() != std::this_thread::get_id()) sendThread_.join();
+    wifi_.end();
     fileLane_.stop();
     channel_.attach(INVALID_SOCKET);
     if (sock_ != INVALID_SOCKET) net::closeSocket(sock_);
@@ -493,7 +495,7 @@ bool ClientSession::readTiles(net::ByteReader& r, int count, int iw, int ih, uin
         if (codec == proto::TILE_RAW) {
             if (dataSize != rawSize) return false;
             pixels = src;
-        } else if (codec == proto::TILE_LZ4) {
+        } else if (codec == proto::TILE_LZ4 || codec == proto::TILE_XOR_LZ4) {
             tileBuf_.resize(rawSize);
             size_t ds = lz4Decompress(src, dataSize, tileBuf_.data(), rawSize);
             if (ds != rawSize) return false;
@@ -504,6 +506,10 @@ bool ClientSession::readTiles(net::ByteReader& r, int count, int iw, int ih, uin
         size_t stride = size_t(w) * 4;
         size_t rowBytes = size_t(tw) * 4;
         uint8_t* dstBase = dst + size_t(y) * stride + size_t(x) * 4;
+        if (codec == proto::TILE_XOR_LZ4) {
+            for (uint16_t row = 0; row < th; ++row) xorBytes(dstBase + size_t(row) * stride, pixels + size_t(row) * rowBytes, rowBytes);
+            continue;
+        }
         for (uint16_t row = 0; row < th; ++row) {
             memcpy(dstBase + size_t(row) * stride, pixels + size_t(row) * rowBytes, rowBytes);
         }

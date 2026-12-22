@@ -727,6 +727,7 @@ LRESULT ViewerWindow::onKeyHook(WPARAM wParam, const KBDLLHOOKSTRUCT& k) {
     if (down) {
         // Auto-repeat is forwarded too: Windows never repeats injected keys by itself on the host.
         keysDown_[vk] = KeyInfo{ scan, flags };
+        flushMove(); // shortcuts act where the pointer is
         session_->sendKey(vk, scan, proto::KEY_DOWN | flags);
         return 1;
     }
@@ -921,16 +922,21 @@ void ViewerWindow::disconnectFlow() {
     if (hwnd_) DestroyWindow(hwnd_);
 }
 
+std::wstring ViewerWindow::lossDetail() const {
+    const std::wstring why = session_ ? session_->lossDetail() : L"";
+    return why.empty() ? L"" : L" [" + why + L"]";
+}
+
 void ViewerWindow::handleRemoteClosed(const std::wstring& reason) {
     if (closing_ || reconnecting_) return;
     if (session_ && session_->connectionLost()) {
-        if (logFn_) logFn_(L"Conexão com " + (info_.hostName.empty() ? address_ : info_.hostName) + L" perdida; tentando reconectar.");
+        if (logFn_) logFn_(L"Conexão com " + (info_.hostName.empty() ? address_ : info_.hostName) + L" perdida; tentando reconectar." + lossDetail());
         startReconnect();
         return;
     }
     closeSession();
     std::wstring msg = L"A conexão com o computador remoto foi encerrada.\n\n" + reason;
-    if (logFn_) logFn_(L"Conexão com " + (info_.hostName.empty() ? address_ : info_.hostName) + L" encerrada: " + reason);
+    if (logFn_) logFn_(L"Conexão com " + (info_.hostName.empty() ? address_ : info_.hostName) + L" encerrada: " + reason + lossDetail());
     MessageBoxW(hwnd_, msg.c_str(), L"LinceDesk", MB_OK | MB_ICONINFORMATION | MB_SETFOREGROUND);
     if (hwnd_) DestroyWindow(hwnd_);
 }
@@ -1106,6 +1112,21 @@ void ViewerWindow::onToolbarClick(int id) {
     }
 }
 
+// Fast mice report up to 1000 positions per second, and on Wi-Fi each small packet costs air time that video needs.
+void ViewerWindow::queueMove() {
+    movePending_ = true;
+    if (net::nowUs() - lastMoveUs_ >= 8000) flushMove();
+    else SetTimer(hwnd_, 2, 10, nullptr); // the last position must arrive even if the mouse stops here
+}
+
+void ViewerWindow::flushMove() {
+    if (!movePending_) return;
+    movePending_ = false;
+    KillTimer(hwnd_, 2);
+    lastMoveUs_ = net::nowUs();
+    if (session_) session_->sendMouse(proto::MOUSE_MOVE, 0, 0, lastNx_, lastNy_);
+}
+
 void ViewerWindow::onMouseMove(int x, int y, WPARAM wParam) {
     if (!trackingMouse_) {
         TRACKMOUSEEVENT tme{ sizeof(tme), TME_LEAVE, hwnd_, 0 };
@@ -1118,7 +1139,7 @@ void ViewerWindow::onMouseMove(int x, int y, WPARAM wParam) {
         uint16_t nx, ny;
         if (mapPoint(x, y, true, nx, ny)) {
             lastNx_ = nx; lastNy_ = ny;
-            session_->sendMouse(proto::MOUSE_MOVE, 0, 0, nx, ny);
+            queueMove();
         }
         return;
     }
@@ -1127,7 +1148,7 @@ void ViewerWindow::onMouseMove(int x, int y, WPARAM wParam) {
     if (mapPoint(x, y, false, nx, ny)) {
         inViewMouse_ = true;
         lastNx_ = nx; lastNy_ = ny;
-        session_->sendMouse(proto::MOUSE_MOVE, 0, 0, nx, ny);
+        queueMove();
     } else {
         inViewMouse_ = false;
     }
@@ -1143,6 +1164,7 @@ void ViewerWindow::onButtonDown(int btn, int x, int y) {
     dragging_ = true;
     SetFocus(hwnd_);
     SetCapture(hwnd_);
+    movePending_ = false; // the click carries the position
     session_->sendMouse(proto::MOUSE_DOWN, uint8_t(btn), 0, nx, ny);
 }
 
@@ -1151,6 +1173,7 @@ void ViewerWindow::onButtonUp(int btn, int x, int y) {
     if (!(localDownMask_ & bit)) return;
     uint16_t nx, ny;
     if (mapPoint(x, y, true, nx, ny)) { lastNx_ = nx; lastNy_ = ny; }
+    movePending_ = false;
     session_->sendMouse(proto::MOUSE_UP, uint8_t(btn), 0, lastNx_, lastNy_);
     localDownMask_ &= ~bit;
     if (localDownMask_ == 0 && dragging_) {
@@ -1171,6 +1194,7 @@ void ViewerWindow::onWheel(int delta, bool horizontal, int, int) {
         else return;
     }
     lastNx_ = nx; lastNy_ = ny;
+    movePending_ = false;
     session_->sendMouse(horizontal ? proto::MOUSE_HWHEEL : proto::MOUSE_WHEEL, 0, delta, nx, ny);
 }
 
@@ -1223,7 +1247,10 @@ LRESULT ViewerWindow::proc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
             return 0;
         }
         case WM_TIMER: {
-            if (wParam == 1) {
+            if (wParam == 2) {
+                KillTimer(hwnd, 2);
+                flushMove();
+            } else if (wParam == 1) {
                 uint64_t now = net::nowMs();
                 if (!toastText_.empty() && now >= toastUntil_) {
                     toastText_.clear();
@@ -1453,6 +1480,7 @@ LRESULT ViewerWindow::proc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
             return 0;
         case WM_DESTROY:
             KillTimer(hwnd, 1);
+            KillTimer(hwnd, 2);
             releaseChrome();
             video_.destroy();
             RemoveClipboardFormatListener(hwnd);

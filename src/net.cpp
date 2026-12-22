@@ -28,22 +28,28 @@ uint64_t nowUs() {
     return uint64_t((long double)c.QuadPart * 1000000.0L / (long double)freq.QuadPart);
 }
 
-bool sendAll(SOCKET s, const void* data, size_t len) {
+bool sendAll(SOCKET s, const void* data, size_t len, int* err) {
     const char* p = static_cast<const char*>(data);
     while (len > 0) {
         int n = send(s, p, int(len > 0x40000000 ? 0x40000000 : len), 0);
-        if (n <= 0) return false;
+        if (n <= 0) {
+            if (err) *err = WSAGetLastError();
+            return false;
+        }
         p += n;
         len -= size_t(n);
     }
     return true;
 }
 
-bool recvAll(SOCKET s, void* data, size_t len) {
+bool recvAll(SOCKET s, void* data, size_t len, int* err) {
     char* p = static_cast<char*>(data);
     while (len > 0) {
         int n = recv(s, p, int(len > 0x40000000 ? 0x40000000 : len), 0);
-        if (n <= 0) return false;
+        if (n <= 0) {
+            if (err) *err = n == 0 ? 0 : WSAGetLastError();
+            return false;
+        }
         p += n;
         len -= size_t(n);
     }
@@ -262,6 +268,27 @@ void EncryptedChannel::releaseKeys() {
 void EncryptedChannel::attach(SOCKET s) {
     std::lock_guard<std::mutex> lock(sendMutex_);
     s_ = s;
+    lastRecvMs_ = nowMs();
+}
+
+void EncryptedChannel::noteFailure(const wchar_t* operation, int err) {
+    const uint64_t silentMs = nowMs() - lastRecvMs_.load();
+    std::wstring what;
+    if (err == 0) what = L"o outro lado fechou a conexão";
+    else if (err == WSAETIMEDOUT) what = L"tempo esgotado";
+    else if (err == WSAECONNRESET) what = L"conexão interrompida pelo outro lado ou pela rede";
+    else if (err == WSAECONNABORTED) what = L"conexão abandonada pelo Windows por falta de resposta";
+    else if (err == WSAENETDOWN || err == WSAENETUNREACH || err == WSAENETRESET || err == WSAEHOSTUNREACH) what = L"rede indisponível";
+    else what = L"falha de rede";
+    std::lock_guard<std::mutex> lk(failureMx_);
+    if (!failure_.empty()) return;
+    failure_ = std::wstring(operation) + L": " + what + (err ? L" (erro " + std::to_wstring(err) + L")" : L"") +
+               L"; última mensagem recebida há " + std::to_wstring(silentMs) + L" ms";
+}
+
+std::wstring EncryptedChannel::failure() const {
+    std::lock_guard<std::mutex> lk(failureMx_);
+    return failure_;
 }
 
 bool EncryptedChannel::setKeys(const uint8_t sendKey[32], const uint8_t sendNonce[4],
@@ -309,19 +336,24 @@ bool EncryptedChannel::sendMsg(uint16_t type, const uint8_t* payload, uint32_t l
                                 len ? out.data() + 8 : &dummy, len, &cbOut, 0);
     if (st != 0 || cbOut != len) return false;
     ++sendSeq_;
-    return sendAll(s_, out.data(), out.size());
+    int err = 0;
+    if (sendAll(s_, out.data(), out.size(), &err)) return true;
+    noteFailure(L"envio", err);
+    return false;
 }
 
 bool EncryptedChannel::recvMsg(uint16_t& type, std::vector<uint8_t>& payload) {
     if (!keysSet_ || s_ == INVALID_SOCKET) return false;
     uint8_t hdr[8];
-    if (!recvAll(s_, hdr, 8)) return false;
+    int err = 0;
+    if (!recvAll(s_, hdr, 8, &err)) { noteFailure(L"recebimento", err); return false; }
     uint32_t len = uint32_t(hdr[0]) | (uint32_t(hdr[1]) << 8) | (uint32_t(hdr[2]) << 16) | (uint32_t(hdr[3]) << 24);
     if (len > proto::kMaxRecord) return false;
     uint16_t msgType = uint16_t(hdr[4]) | (uint16_t(hdr[5]) << 8);
 
     std::vector<uint8_t> ct(size_t(len) + 16);
-    if (!recvAll(s_, ct.data(), ct.size())) return false;
+    if (!recvAll(s_, ct.data(), ct.size(), &err)) { noteFailure(L"recebimento", err); return false; }
+    lastRecvMs_ = nowMs();
 
     const uint64_t seq = recvSeq_;
     uint8_t seqLe[8];

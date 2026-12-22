@@ -6,6 +6,7 @@
 #include <cstddef>
 #include <vector>
 #include <string>
+#include <atomic>
 #include <mutex>
 #include "protocol.h"
 
@@ -83,8 +84,9 @@ private:
     const uint8_t* end_;
 };
 
-bool sendAll(SOCKET s, const void* data, size_t len);
-bool recvAll(SOCKET s, void* data, size_t len);
+// On failure err receives the Winsock error, or 0 when the other side closed the connection.
+bool sendAll(SOCKET s, const void* data, size_t len, int* err = nullptr);
+bool recvAll(SOCKET s, void* data, size_t len, int* err = nullptr);
 // Like recvAll, but the whole buffer must arrive before deadlineMs (nowMs clock), however slowly the peer trickles bytes.
 bool recvAllUntil(SOCKET s, void* data, size_t len, uint64_t deadlineMs);
 void closeSocket(SOCKET& s);
@@ -131,8 +133,14 @@ public:
         return sendMsg(type, payload.data(), uint32_t(payload.size()));
     }
     bool recvMsg(uint16_t& type, std::vector<uint8_t>& payload);
+    // Why the connection failed (first failure only), for the log. Empty while it works.
+    std::wstring failure() const;
 
 private:
+    void noteFailure(const wchar_t* operation, int err);
+    mutable std::mutex failureMx_;
+    std::wstring failure_;
+    std::atomic<uint64_t> lastRecvMs_{0};
     void releaseKeys();
     SOCKET s_ = INVALID_SOCKET;
     void* hAlgSend_ = nullptr;

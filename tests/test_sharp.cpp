@@ -140,7 +140,16 @@ static void run(double mbps, bool sharp, uint16_t port, bool gpu = false) {
             const size_t wrong = compare(mean);
             printf("      parada: %.1f%% dos pixels diferentes, erro medio %.2f\n", 100.0 * double(wrong) / (double(W) * H), mean);
         }
+        const uint64_t crossBytes = relay.bytes, crossT0 = net::nowMs();
         measure(L"cross", "cursor em cruz", 2500);
+        if (sharp && mbps == 0) {
+            const double crossMbps = double(relay.bytes - crossBytes) * 8 / 1000 / double(net::nowMs() - crossT0);
+            expect(crossMbps < 12, "a moving crosshair costs little");
+        }
+        if (sharp) {
+            scene(L"still");
+            expect(untilExact(8000) >= 0, "exact again after the crosshair");
+        }
         const double panFps = measure(L"pan", "pan", 3000);
         scene(L"still");
         if (sharp) {
