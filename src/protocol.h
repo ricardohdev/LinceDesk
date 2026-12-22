@@ -14,6 +14,8 @@ constexpr uint32_t kMaxClipboard = 4u * 1024u * 1024u;
 // Plaintext handshake sizes (bytes).
 constexpr int kCHelloSize = 40;  // magic(4) version(2) flags(2) clientNonce(32)
 constexpr int kSHeaderSize = 40;  // magic(4) version(2) status(2) serverNonce(32)
+// CHello flags; older servers ignore them.
+constexpr uint16_t CH_BUSY_NAME = 1; // understands MSG_BUSY: a busy server goes on to check the password instead of answering HS_BUSY
 constexpr int kProofSize = 32;
 constexpr int kAuthReplySize = 33; // ok(1) serverProof(32)
 
@@ -50,7 +52,8 @@ enum MsgType : uint16_t {
     MSG_EXACT_TILES = 22,   // S->C : u32 frameId, u32 w, u32 h, u16 target, u16 tileCount, tiles as in MSG_VIDEO_FRAME; lossless, drawn over
                             // the current picture and acknowledged with MSG_FRAME_ACK (ids shared with MSG_VIDEO_H264)
     MSG_REQUEST_FPS = 23,   // C->S : u16 fps, for this session only; answered with MSG_SESSION_INFO. Only after SF_SET_FPS
-    // 24 to 29 are free.
+    MSG_BUSY = 24,          // S->C : name of the computer in session (may be empty), in place of MSG_SESSION_INFO. Only after CH_BUSY_NAME
+    // 25 to 29 are free.
     MSG_UDP_OPEN = 30,      // C->S : u16 client UDP port, 0 = picture over TCP only. Only after SF_UDP
     MSG_UDP_READY = 31,     // S->C : u16 server UDP port, 0 = could not open one
     MSG_UDP_STATE = 32,     // S->C : u8 1 = picture goes over UDP now (udp.h), 0 = over TCP

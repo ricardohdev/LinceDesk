@@ -78,6 +78,8 @@ public:
     std::wstring lossDetail() const { return channel_.failure(); } // technical cause, for the log
     // After a failed connectTo: true when trying again may work (network, busy), false for wrong password, refusal...
     bool canRetry() const { return !fatal_; }
+    // After a failed connectTo: another session holds the host. With canRetry() it may be a lost one of this same computer.
+    bool hostBusy() const { return busy_; }
     const std::string& host() const { return host_; }
     uint16_t port() const { return port_; }
     const std::string& password() const { return password_; }
@@ -149,6 +151,7 @@ private:
     std::string host_, password_;
     uint16_t port_ = 0;
     bool fatal_ = false;
+    bool busy_ = false;
     std::atomic<bool> peerClosed_{false};
     FileLane fileLane_;
     FileWindow window_;

@@ -1818,7 +1818,9 @@ void Server::handleConnection(SOCKET sock, sockaddr_in addr) {
     }
     if (!running_.load()) { closeNow(); return; }
     // Only authenticated clients ever own the slot; it is taken after the password check below.
-    if (slotBusy_.load()) {
+    // Who is connected is only told to those who know the password, so newer clients go through the check first.
+    const bool tellsWho = ((uint16_t(chello[6]) | (uint16_t(chello[7]) << 8)) & proto::CH_BUSY_NAME) != 0;
+    if (slotBusy_.load() && !tellsWho) {
         sendSHeader(proto::HS_BUSY, nullptr);
         closeNow();
         return;
@@ -1888,7 +1890,15 @@ void Server::handleConnection(SOCKET sock, sockaddr_in addr) {
     }
     std::string clientName = nameUtf8.empty() ? "Cliente" : nameUtf8;
 
-    if (slotBusy_.exchange(true)) { // another client authenticated at the same time
+    if (slotBusy_.exchange(true)) {
+        if (tellsWho) {
+            net::ByteWriter w;
+            w.str(utf8(this->clientName())); // empty while the other connection still waits for approval
+            ch.sendMsg(proto::MSG_BUSY, w.vec());
+            log(2, L"\"" + wide(clientName) + L"\" (" + wide(ip) + L") tentou conectar com uma sessão em andamento.");
+            closeNow();
+            return;
+        }
         std::string busy = "O computador remoto já está em uma sessão ativa.";
         ch.sendMsg(proto::MSG_DISCONNECT, reinterpret_cast<const uint8_t*>(busy.data()), uint32_t(busy.size()));
         closeNow();

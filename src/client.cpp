@@ -72,6 +72,7 @@ bool ClientSession::connectTo(const std::string& host, uint16_t port, const std:
     if (sock_ != INVALID_SOCKET) { err = L"Sessão já conectada."; return false; }
     host_ = host; port_ = port; password_ = password;
     fatal_ = false;
+    busy_ = false;
     auto fail = [&](const std::wstring& msg) -> bool {
         err = msg;
         if (sock_ != INVALID_SOCKET) net::closeSocket(sock_);
@@ -90,7 +91,7 @@ bool ClientSession::connectTo(const std::string& host, uint16_t port, const std:
     uint8_t chello[proto::kCHelloSize] = {};
     w32(chello, proto::kMagic);
     w16(chello + 4, proto::kVersion);
-    w16(chello + 6, 0);
+    w16(chello + 6, proto::CH_BUSY_NAME);
     memcpy(chello + 8, cnonce, 32);
     if (!net::sendAll(sock_, chello, sizeof(chello))) return fail(L"Falha de rede ao iniciar a conexão.");
 
@@ -100,7 +101,10 @@ bool ClientSession::connectTo(const std::string& host, uint16_t port, const std:
     uint16_t version = uint16_t(sheader[4]) | (uint16_t(sheader[5]) << 8);
     uint16_t status = uint16_t(sheader[6]) | (uint16_t(sheader[7]) << 8);
     if (magic != proto::kMagic || version != proto::kVersion) return refuse(L"O computador remoto usa uma versão incompatível do LinceDesk.");
-    if (status == proto::HS_BUSY) return fail(L"O computador remoto já está em uma sessão ativa. Tente novamente em instantes.");
+    if (status == proto::HS_BUSY) {
+        busy_ = true;
+        return fail(L"O computador remoto já está em uma sessão ativa. Tente novamente em instantes.");
+    }
     if (status == proto::HS_LOCKED) return fail(L"Muitas tentativas de senha. Aguarde 30 segundos e tente novamente.");
     if (status != proto::HS_OK) return fail(L"O servidor recusou a conexão (código " + std::to_wstring(status) + L").");
 
@@ -134,6 +138,18 @@ bool ClientSession::connectTo(const std::string& host, uint16_t port, const std:
         if (type == proto::MSG_DISCONNECT) {
             std::wstring why = wide(std::string(reinterpret_cast<const char*>(payload.data()), payload.size()));
             return refuse(why.empty() ? L"Conexão recusada pelo computador remoto." : why);
+        }
+        if (type == proto::MSG_BUSY) {
+            busy_ = true;
+            net::ByteReader r(payload);
+            std::string name;
+            if (!r.str(name, 256)) name.clear();
+            std::wstring who;
+            for (wchar_t c : wide(name)) if (c >= 32 && c != 127 && who.size() < 64) who += c;
+            if (who.empty()) return fail(L"O computador remoto já está em uma sessão ativa. Tente novamente em instantes.");
+            // Our own name: most likely a session lost in a network drop, which the host has yet to give up on.
+            fatal_ = lstrcmpiW(who.c_str(), wide(getComputerNameUtf8()).c_str()) != 0;
+            return fail(who + L" já está conectado.");
         }
         if (type == proto::MSG_PING) { channel_.sendMsg(proto::MSG_PONG, payload); tries--; continue; }
     }

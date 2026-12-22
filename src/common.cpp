@@ -290,6 +290,12 @@ void Config::setRecent(const std::string& name, const std::string& host, int por
     recentPassword = rememberClientPassword ? password : std::string();
 }
 
+std::string Config::recentPasswordFor(const std::string& formHost, int formPort, const std::string& formPassword, bool edited) const {
+    const bool sameComputer = formHost.empty() || (formHost == recentHost && formPort == recentPort);
+    if (sameComputer && !formPassword.empty() && (edited || recentPassword.empty())) return formPassword;
+    return recentPassword;
+}
+
 void Config::save() const {
     std::wstring path = getAppDataDir() + L"\\config.ini";
     std::ofstream f(std::filesystem::path(path), std::ios::binary | std::ios::trunc);
