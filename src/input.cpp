@@ -94,6 +94,43 @@ bool injectKey(uint16_t vk, uint16_t scan, uint32_t flags) {
     return SendInput(1, &in, sizeof(INPUT)) == 1;
 }
 
+// Mandatory integrity level of a process token, or -1 when it cannot be read.
+static int integrityLevel(HANDLE process) {
+    HANDLE token = nullptr;
+    if (!OpenProcessToken(process, TOKEN_QUERY, &token)) return -1;
+    alignas(TOKEN_MANDATORY_LABEL) uint8_t buf[sizeof(TOKEN_MANDATORY_LABEL) + SECURITY_MAX_SID_SIZE];
+    DWORD got = 0;
+    int level = -1;
+    if (GetTokenInformation(token, TokenIntegrityLevel, buf, sizeof(buf), &got)) {
+        PSID sid = reinterpret_cast<TOKEN_MANDATORY_LABEL*>(buf)->Label.Sid;
+        level = int(*GetSidSubAuthority(sid, DWORD(*GetSidSubAuthorityCount(sid) - 1)));
+    }
+    CloseHandle(token);
+    return level;
+}
+
+bool hasMoreRights(DWORD pid) {
+    static const int mine = integrityLevel(GetCurrentProcess());
+    if (mine < 0 || mine >= int(SECURITY_MANDATORY_SYSTEM_RID)) return false;
+    HANDLE process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
+    if (!process) return GetLastError() == ERROR_ACCESS_DENIED;
+    SetLastError(ERROR_SUCCESS);
+    const int theirs = integrityLevel(process);
+    // A program without rights may not even read the token of one that has them.
+    const bool more = theirs < 0 ? GetLastError() == ERROR_ACCESS_DENIED : theirs > mine;
+    CloseHandle(process);
+    return more;
+}
+
+Blocked inputBlocked() {
+    if (desktop::following()) return Blocked::No; // the service agent reaches every desktop and window
+    if (!desktop::inputOnUserDesktop()) return Blocked::SecureDesktop;
+    DWORD pid = 0;
+    HWND front = GetForegroundWindow();
+    if (!front || !GetWindowThreadProcessId(front, &pid) || !pid) return Blocked::No;
+    return hasMoreRights(pid) ? Blocked::AdminWindow : Blocked::No;
+}
+
 typedef void (WINAPI *SendSASFn)(BOOL);
 bool sendSas() {
     DWORD policy = 0, size = sizeof(policy); // bit 0: services, bit 1: UIAccess programs

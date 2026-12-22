@@ -2,6 +2,7 @@
 #include "../src/server.h"
 #include "../src/client.h"
 #include "../src/common.h"
+#include "../src/input.h"
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
@@ -73,7 +74,71 @@ static uint64_t fileSize(const std::wstring& path) {
     return (uint64_t(fad.nFileSizeHigh) << 32) | fad.nFileSizeLow;
 }
 
-int main() {
+static std::atomic<int> gProbeClicks{0};
+
+static LRESULT CALLBACK probeWndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
+    if (m == WM_MOUSEACTIVATE) return MA_NOACTIVATE;
+    if (m == WM_LBUTTONDOWN) ++gProbeClicks;
+    return DefWindowProcW(h, m, w, l);
+}
+
+// Runs in a child process with the rights of a normal program, while a window of the elevated test is in front.
+// Exit code: 0x100 + 1 (blocked window detected) + 2 (SendInput reported success) + 4 (a click reached our own window).
+static int blockedInputProbe() {
+    WNDCLASSW wc{};
+    wc.lpfnWndProc = probeWndProc;
+    wc.hInstance = GetModuleHandleW(nullptr);
+    wc.lpszClassName = L"LinceDeskProbe";
+    RegisterClassW(&wc);
+    HWND own = CreateWindowExW(WS_EX_TOPMOST | WS_EX_NOACTIVATE, wc.lpszClassName, L"", WS_POPUP, 300, 300, 200, 200, nullptr, nullptr, wc.hInstance, nullptr);
+    ShowWindow(own, SW_SHOWNOACTIVATE);
+    pump();
+    int result = 0x100;
+    if (input::inputBlocked() == input::Blocked::AdminWindow) result |= 1;
+    const RECT screen{ 0, 0, GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN) };
+    const auto at = [](int v, LONG size) { return uint16_t(v * 65535 / (size - 1)); };
+    const uint16_t nx = at(400, screen.right), ny = at(400, screen.bottom);
+    if (input::injectMouse(proto::MOUSE_DOWN, proto::BTN_LEFT, 0, nx, ny, screen)) result |= 2;
+    input::injectMouse(proto::MOUSE_UP, proto::BTN_LEFT, 0, nx, ny, screen);
+    if (waitFor([] { return gProbeClicks.load() > 0; }, 1000)) result |= 4;
+    DestroyWindow(own);
+    return result;
+}
+
+// Starts this test again with medium integrity, like a program opened without "run as administrator".
+static int runProbeWithoutRights() {
+    HANDLE self = nullptr, token = nullptr;
+    if (!OpenProcessToken(GetCurrentProcess(), TOKEN_DUPLICATE | TOKEN_QUERY, &self)) return -1;
+    const BOOL dup = DuplicateTokenEx(self, MAXIMUM_ALLOWED, nullptr, SecurityImpersonation, TokenPrimary, &token);
+    CloseHandle(self);
+    if (!dup) return -1;
+    BYTE sidBuf[SECURITY_MAX_SID_SIZE];
+    DWORD sidSize = sizeof(sidBuf);
+    CreateWellKnownSid(WinMediumLabelSid, nullptr, sidBuf, &sidSize);
+    TOKEN_MANDATORY_LABEL label{};
+    label.Label.Attributes = SE_GROUP_INTEGRITY;
+    label.Label.Sid = sidBuf;
+    DWORD code = DWORD(-1);
+    if (SetTokenInformation(token, TokenIntegrityLevel, &label, sizeof(label) + sidSize)) {
+        std::wstring cmd = L"\"" + getExePath() + L"\" --blocked-input-probe";
+        STARTUPINFOW si{};
+        si.cb = sizeof(si);
+        PROCESS_INFORMATION pi{};
+        if (CreateProcessAsUserW(token, nullptr, cmd.data(), nullptr, nullptr, FALSE, 0, nullptr, nullptr, &si, &pi)) {
+            waitFor([&] { return WaitForSingleObject(pi.hProcess, 0) == WAIT_OBJECT_0; }, 10000);
+            GetExitCodeProcess(pi.hProcess, &code);
+            CloseHandle(pi.hThread);
+            CloseHandle(pi.hProcess);
+        } else {
+            printf("      CreateProcessAsUser: erro %lu\n", GetLastError());
+        }
+    }
+    CloseHandle(token);
+    return int(code);
+}
+
+int main(int argc, char** argv) {
+    if (argc > 1 && strcmp(argv[1], "--blocked-input-probe") == 0) return blockedInputProbe();
     net::init();
 
     WNDCLASSW wc{};
@@ -88,6 +153,22 @@ int main() {
         if (cond) printf("[OK] %s\n", what);
         else { printf("[FAIL] %s\n", what); ++failures; }
     };
+
+    // Input that Windows drops because a window with more rights is in front.
+    expect(!input::hasMoreRights(GetCurrentProcessId()), "own process does not block input");
+    if (!isAdmin()) {
+        printf("[--] sem administrador: teste do bloqueio de cliques pulado\n");
+    } else {
+        HWND front = CreateWindowExW(0, L"STATIC", L"Janela de administrador", WS_OVERLAPPEDWINDOW | WS_VISIBLE, 600, 100, 300, 200, nullptr, nullptr, wc.hInstance, nullptr);
+        SetForegroundWindow(front);
+        const bool inFront = waitFor([&] { return GetForegroundWindow() == front; }, 2000);
+        expect(input::inputBlocked() != input::Blocked::AdminWindow, "a window with the same rights does not block input");
+        const int r = runProbeWithoutRights();
+        printf("      na frente=%d, resultado=0x%x: detectado=%d, SendInput ok=%d, clique chegou=%d\n", int(inFront), unsigned(r), r & 1, (r >> 1) & 1, (r >> 2) & 1);
+        expect(inFront && r >= 0x100 && r < 0x108, "probe without administrator rights ran");
+        expect((r & 1) != 0, "administrator window in front is detected");
+        DestroyWindow(front);
+    }
 
     Server server;
     ServerOptions opt;
