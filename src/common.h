@@ -57,6 +57,9 @@ struct Config {
     std::string recentPassword; // only with rememberClientPassword; DPAPI in file
 
     void setRecent(const std::string& name, const std::string& host, int port, const std::string& password);
+    // Password to reconnect with: the one in the form when it was typed for that computer and is newer than
+    // the saved one (or nothing is saved). Never one typed for another computer. Empty = has to be asked.
+    std::string recentPasswordFor(const std::string& formHost, int formPort, const std::string& formPassword, bool edited) const;
 
     void load();
     void save() const;
