@@ -4,6 +4,8 @@ Acesso remoto de tela **em C++ nativo para Windows**, feito para redes locais (L
 
 O LinceDesk espelha a tela física de um computador da rede e envia mouse/teclado por um canal criptografado. O software que você usa continua rodando normalmente na sessão local do computador de origem — o LinceDesk não cria sessão de Área de Trabalho Remota (RDP), não instala driver de vídeo virtual e não altera a topologia de monitores.
 
+**Versão atual: [1.0.0-beta10](https://github.com/ricardohdev/LinceDesk/releases/latest)** (Windows 10/11, 64 bits). As novidades de cada versão estão na [página de releases](https://github.com/ricardohdev/LinceDesk/releases).
+
 ## Por que acesso remoto sem RDP?
 
 Alguns aplicativos com licenciamento vinculado ao computador ou à sessão local podem entrar em modo de avaliação (*trial*) quando executados dentro de uma sessão RDP do Windows. O LinceDesk evita esse cenário porque não usa RDP em nenhum momento: ele apenas captura a tela da sessão física e injeta mouse/teclado localmente.
@@ -24,8 +26,9 @@ O LinceDesk detecta quando foi iniciado dentro de uma sessão RDP/fora do consol
 - **Vídeo H.264** (Media Foundation, codificação pelo processador ou, opcionalmente, pela placa de vídeo) com ajuste automático de bitrate conforme a rede; telas acima de 1080p são reduzidas para 1080p na transmissão, ou enviadas na resolução nativa se você preferir.
 - **Nitidez para CAD**: onde a tela está parada ou muda pouco, a imagem é enviada sem perda, pixel a pixel; o vídeo H.264 cobre só o que se move muito (pan, zoom, vídeos). Linhas finas coloridas e textos ficam idênticos aos do host.
 - **Modo compatível por blocos 64×64** (quando o H.264 não está disponível): apenas regiões alteradas são enviadas, comprimidas com **LZ4** (codificação paralela em até 4 threads em quadros com muitas regiões alteradas).
-- **Ritmo de quadros configurável**: 15, 24, 30 ou 60 fps (padrão 60 fps), com temporização em microssegundos para não haver deriva contra telas de 60 Hz. Quem acessa também pode mudar, no botão de fps da janela remota, sem reconectar (vale só para a sessão; precisa do beta10 nos dois PCs).
-- **Cliente rápido**: escalonamento por software com **AVX2** (média por área ao reduzir, bilinear ao ampliar) + SSE4.1/fallback escalar, em até 4 threads; barras de ferramentas e status em cache; buffer de quadro com snapshots imutáveis (o thread de recepção nunca espera a pintura).
+- **Ritmo de quadros configurável**: 15, 24, 30 ou 60 fps (padrão 60 fps), com temporização em microssegundos para não haver deriva contra telas de 60 Hz. Quem acessa também pode mudar, no botão de fps da janela remota, sem reconectar (não altera a configuração do host e fica salvo para as próximas conexões; precisa do beta10 nos dois PCs).
+- **Visualizador com Direct3D 11**: a placa de vídeo converte as cores e redimensiona a imagem, e cada quadro aparece assim que chega. Sem Direct3D, volta sozinho ao desenho por software (GDI, com escalonamento **AVX2**/SSE4.1 em até 4 threads).
+- **Reconexão automática**: se a rede cair, a janela remota mantém a última imagem e tenta reconectar por até 2 minutos.
 - **Mouse e teclado completos**: botões, roda, botões laterais, teclas modificadoras e atalhos (`Alt+Tab`, tecla Windows etc.) capturados por hook de teclado.
 - **Atalhos locais no visualizador**: `F11` entra e sai da tela cheia (o `Esc` vai para o computador remoto), `Ctrl+Alt+End` pede `Ctrl+Alt+Del` ao host (veja *Limitações*).
 - **Criptografia AES-256-GCM** via Windows CNG/BCrypt (acelerada por AES-NI) em cada registro, com nonce e AAD por sequência; autenticação mútua com **PBKDF2-HMAC-SHA256** (120.000 iterações).
@@ -33,10 +36,11 @@ O LinceDesk detecta quando foi iniciado dentro de uma sessão RDP/fora do consol
 - **Ponteiro do mouse** com o formato do computador remoto (texto, redimensionar, mão etc.).
 - **Área de transferência**: sincronização de texto nos dois sentidos, com opção de desligar. O que você copia em outros programas só é enviado quando você volta à janela remota, e conteúdo marcado como privado por gerenciadores de senhas nunca é enviado.
 - **Acompanha a tela do host**: se a resolução mudar ou um monitor for desligado/conectado durante a sessão, a imagem se reajusta sozinha.
-- **Transferência de arquivos** nos dois sentidos, com progresso em `Downloads\LinceDesk`; no visualizador também é possível arrastar e soltar arquivos.
+- **Transferência de arquivos** nos dois sentidos, com progresso e sem travar a imagem; os recebidos ficam em `Downloads\LinceDesk`. No visualizador também é possível arrastar e soltar arquivos.
 - **Múltiplos monitores**: o host escolhe a tela monitorada e o cliente pode alternar entre elas na barra de ferramentas. *Todos os monitores* usa captura GDI (uma duplicação DXGI por monitor está no roadmap).
+- **Serviço do Windows (opcional)**: acesso também na tela de login e nos avisos de administrador (veja *Serviço do Windows*).
 - **Bandeja do sistema**, início automático do servidor, liberação de firewall com um clique (UAC) e opção de reiniciar como administrador.
-- **Sem dependências em tempo de execução**: executável único, estático (~1,7 MB).
+- **Sem dependências em tempo de execução**: executável único, estático (~1,9 MB).
 
 ## Como usar
 
@@ -88,6 +92,8 @@ Ferramentas de acesso remoto não assinadas digitalmente são frequentemente sin
 
 Free code signing provided by [SignPath.io](https://about.signpath.io), certificate by [SignPath Foundation](https://signpath.org).
 
+> A assinatura ainda está em andamento: as versões publicadas até o beta10 **não são assinadas**, e o Windows pode mostrar o aviso do SmartScreen. Confira o SHA-256 do release.
+
 - **Somente os executáveis compilados pelo GitHub Actions** (`.github/workflows/release.yml`) a partir deste repositório público são enviados para assinatura. O build usa o w64devkit 2.12.1, baixado com hash SHA-256 verificado.
 - **Papéis:**
   - Autores (committers) e revisores: [Ricardo Ramos](https://github.com/ricardohdev)
@@ -133,7 +139,7 @@ O executável é gerado em `dist\LinceDesk.exe`. Com GNU Make disponível:
 
 ```bash
 make          # gera dist/LinceDesk.exe
-make test     # testes de núcleo/criptografia e integração ponta a ponta
+make test     # núcleo/criptografia, H.264, integração ponta a ponta, agente do serviço e nitidez
 ```
 
 ## Estrutura
@@ -145,26 +151,43 @@ make test     # testes de núcleo/criptografia e integração ponta a ponta
 | `src/service.*` | Serviço do Windows: supervisor, agente na sessão da tela, instalação e remoção |
 | `src/desktop.*` | Acompanha a área de trabalho ativa (login, UAC) e age com a identidade do usuário |
 | `src/viewer.*` | Janela remota, mouse/teclado, clipboard, arquivos, tela cheia, barras em cache |
-| `src/server.*` | Servidor TCP, sessão, captura, diff por tiles, LZ4 paralelo, transferências |
+| `src/videoview.*` | Apresentação do vídeo com Direct3D 11 |
+| `src/server.*` | Servidor TCP, sessão, ritmo de quadros, blocos exatos (nitidez), ajuste de bitrate, transferências |
 | `src/client.*` | Cliente TCP, handshake, snapshots de quadro, arquivos |
 | `src/capture.*` | Enumeração de monitores, captura DXGI Desktop Duplication + fallback GDI |
+| `src/h264.*` | Codificação e decodificação H.264 (Media Foundation, processador ou placa de vídeo) e conversão de cores |
 | `src/scaler.*` | Redimensionamento BGRA rápido (área/bilinear, AVX2/SSE4.1, até 4 threads) |
 | `src/codec.*` | LZ4 block e hash de tiles |
+| `src/protocol.h` | Mensagens e recursos negociados entre cliente e servidor |
+| `src/lane.h`, `src/filelane.h`, `src/workpool.h` | Threads de codificação, de arquivos e de tarefas curtas por quadro |
 | `src/crypto.*` | SHA-256, HMAC, PBKDF2, ChaCha20 (legado dos testes), aleatoriedade |
 | `src/net.*` | Sockets, serialização, canal AES-256-GCM (CNG) |
 | `src/input.*` | Injeção SendInput, SendSAS e bloqueio de entrada local |
 | `src/ui_theme.*` | Tema, desenho GDI+, clipboard, diálogo de arquivo, firewall |
-| `tests/` | Testes de criptografia/codec e integração fim a fim |
+| `tests/` | Testes de criptografia/codec, H.264, integração fim a fim, serviço e nitidez |
 
 ## Limitações conhecidas / roadmap
 
-- [ ] Codificação H.264 por hardware (Quick Sync/NVENC/AMF) para movimento de tela inteira em Wi-Fi/rede 100 Mbps.
-- [ ] Apresentação por Direct3D 11 (swapchain flip) no visualizador.
+### Limitações
+
+- Uma sessão por vez em cada host, apenas IPv4 e rede local. Pela internet, use uma VPN (sem NAT traversal).
+- Sem áudio, chat ou transferência de pastas.
+- A tela de login e os avisos do UAC só aparecem com o serviço do Windows ativo.
+- `Ctrl+Alt+Del` só é aceito se a política *SoftwareSASGeneration* do Windows permitir serviços; o LinceDesk não altera essa política e avisa quando não está disponível. Use `Ctrl+Shift+Esc` para o Gerenciador de Tarefas.
+
+### Já entregue
+
+- [x] Codificação H.264 pela placa de vídeo, opcional (beta7).
+- [x] Apresentação por Direct3D 11 no visualizador (beta7).
+- [x] Serviço do Windows para a tela de login e o UAC (beta8).
+- [x] Nitidez para CAD, com imagem sem perda onde a tela está parada (beta9).
+- [x] Fps ajustável por quem acessa, sem reconectar (beta10).
+
+### Pendente
+
+- [ ] Assinatura digital do executável.
 - [ ] Duplicação DXGI por monitor para o modo *Todos os monitores*.
 - [ ] Repasse de regiões sujas do DXGI (`GetFrameDirtyRects`) para evitar recalcular hash de toda a tela.
-- [ ] A tela de login e os avisos do UAC só aparecem com o serviço do Windows ativo.
-- [ ] `Ctrl+Alt+Del` só é aceito se a política *SoftwareSASGeneration* do Windows permitir serviços; o LinceDesk não altera essa política e avisa quando não está disponível. Use `Ctrl+Shift+Esc` para o Gerenciador de Tarefas.
-- [ ] Sessão única por host, apenas IPv4/LAN (sem NAT traversal), sem áudio/chat/pastas.
 
 ## Licença
 
