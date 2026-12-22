@@ -35,6 +35,10 @@ public:
 
     // Encodes one frame. out receives an Annex-B access unit (may be empty while the encoder buffers).
     bool encode(const uint8_t* bgra, int stride, bool forceKey, std::vector<uint8_t>& out, bool& isKey);
+    // The same in two steps: convert() copies the picture into nv12 and may run on another thread while the previous
+    // picture is being encoded; encodeNv12() then takes it.
+    void convert(const uint8_t* bgra, int stride, std::vector<uint8_t>& nv12) const;
+    bool encodeNv12(const std::vector<uint8_t>& nv12, bool forceKey, std::vector<uint8_t>& out, bool& isKey);
     bool setBitrate(int kbps);
 
 private:

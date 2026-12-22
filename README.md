@@ -22,6 +22,7 @@ O LinceDesk detecta quando foi iniciado dentro de uma sessão RDP/fora do consol
 - **Host + cliente no mesmo executável**: aba *Este computador* (servidor) e *Acessar computador* (cliente).
 - **Captura DXGI Desktop Duplication** com fallback automático para **GDI BitBlt**; tenta todos os adaptadores que expõem a tela e volta a tentar DXGI periodicamente se cair para GDI.
 - **Vídeo H.264** (Media Foundation, codificação pelo processador ou, opcionalmente, pela placa de vídeo) com ajuste automático de bitrate conforme a rede; telas acima de 1080p são reduzidas para 1080p na transmissão, ou enviadas na resolução nativa se você preferir.
+- **Nitidez para CAD**: onde a tela está parada ou muda pouco, a imagem é enviada sem perda, pixel a pixel; o vídeo H.264 cobre só o que se move muito (pan, zoom, vídeos). Linhas finas coloridas e textos ficam idênticos aos do host.
 - **Modo compatível por blocos 64×64** (quando o H.264 não está disponível): apenas regiões alteradas são enviadas, comprimidas com **LZ4** (codificação paralela em até 4 threads em quadros com muitas regiões alteradas).
 - **Ritmo de quadros configurável**: 15, 24, 30 ou 60 fps (padrão 60 fps), com temporização em microssegundos para não haver deriva contra telas de 60 Hz.
 - **Cliente rápido**: escalonamento por software com **AVX2** (média por área ao reduzir, bilinear ao ampliar) + SSE4.1/fallback escalar, em até 4 threads; barras de ferramentas e status em cache; buffer de quadro com snapshots imutáveis (o thread de recepção nunca espera a pintura).
@@ -50,7 +51,9 @@ Dicas:
 - Fechar a janela do host (X) minimiza para a bandeja enquanto o servidor está ativo. Para encerrar de verdade, use o menu da bandeja → **Sair**.
 - Com o servidor ativo, o PC não dorme. Para mudar isso, desmarque **Manter este PC acordado** no menu da bandeja (dormindo, ele não aceita conexões).
 - Se o servidor estiver com o processador ocupado (jogos, por exemplo), marque **Usar a placa de vídeo para transmitir** no menu da bandeja. Alivia o processador, com um pouco mais de atraso. Se a placa não servir, o LinceDesk usa o processador.
+- **Nitidez para CAD** vem ligada no menu da bandeja do servidor. Para linhas perfeitas, veja a imagem em 100% ou em tela cheia e, se a tela do servidor passar de 1080p, ligue também a resolução nativa. Os dois PCs precisam do beta9 ou mais novo.
 - Telas maiores que 1920x1080 são reduzidas para 1080p na transmissão. Para ver todos os detalhes, marque **Transmitir na resolução nativa** no menu da bandeja do servidor (até 4096x2304; gasta mais rede e processador).
+- Em **Acessar computador**, o último PC acessado aparece pelo nome. Clique nele para reconectar; se **Lembrar senha neste computador** estiver desmarcado, o LinceDesk pede só a senha.
 - **Gerar nova** troca a senha na hora, sem reiniciar o servidor.
 - Na janela remota: `F11` alterna tela cheia, **Enviar** (ou arrastar arquivos) transfere arquivos.
 

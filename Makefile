@@ -25,11 +25,12 @@ $(OUT): $(OBJS) build/app.res.o
 	mkdir -p dist
 	$(CXX) $(OBJS) build/app.res.o -o $@ $(LDFLAGS_GUI) $(LIBS)
 
-test: tests/test_core.exe tests/test_integration.exe tests/test_h264.exe tests/test_service.exe
+test: tests/test_core.exe tests/test_integration.exe tests/test_h264.exe tests/test_service.exe tests/test_sharp.exe
 	./tests/test_core.exe
 	./tests/test_h264.exe
 	./tests/test_integration.exe
 	./tests/test_service.exe
+	./tests/test_sharp.exe
 
 tests/test_core.exe: tests/test_core.cpp src/crypto.cpp src/codec.cpp src/net.cpp
 	$(CXX) $(CXXFLAGS) -static -static-libgcc -static-libstdc++ tests/test_core.cpp src/crypto.cpp src/codec.cpp src/net.cpp -o $@ -lws2_32 -lbcrypt
@@ -45,8 +46,12 @@ SERVICE_TEST_OBJS = $(filter-out build/main.o build/launcher.o build/viewer.o bu
 tests/test_service.exe: tests/test_service.cpp $(SERVICE_TEST_OBJS)
 	$(CXX) $(CXXFLAGS) -static -static-libgcc -static-libstdc++ tests/test_service.cpp $(SERVICE_TEST_OBJS) -o $@ $(LIBS)
 
+SHARP_TEST_OBJS = build/server.o build/client.o $(patsubst src/%.cpp,build/%.o,$(CORE_SRCS))
+tests/test_sharp.exe: tests/test_sharp.cpp $(SHARP_TEST_OBJS)
+	$(CXX) $(CXXFLAGS) -static -static-libgcc -static-libstdc++ tests/test_sharp.cpp $(SHARP_TEST_OBJS) -o $@ $(TEST_LIBS)
+
 clean:
-	rm -rf build dist/LinceDesk.exe tests/test_core.exe tests/test_h264.exe tests/test_integration.exe tests/test_service.exe
+	rm -rf build dist/LinceDesk.exe tests/test_core.exe tests/test_h264.exe tests/test_integration.exe tests/test_service.exe tests/test_sharp.exe
 
 -include $(OBJS:.o=.d)
 

@@ -120,7 +120,8 @@ bool ClientSession::connectTo(const std::string& host, uint16_t port, const std:
         net::ByteWriter w;
         w.str(getComputerNameUtf8());
         w.u32(proto::kVersion);
-        w.u32((h264::decoderAvailable() ? uint32_t(proto::CAP_H264) : 0u) | uint32_t(proto::CAP_CURSOR) | uint32_t(proto::CAP_FILE_ACK));
+        w.u32((h264::decoderAvailable() ? uint32_t(proto::CAP_H264) : 0u) | uint32_t(proto::CAP_CURSOR) | uint32_t(proto::CAP_FILE_ACK) |
+              uint32_t(proto::CAP_EXACT));
         if (!channel_.sendMsg(proto::MSG_CLIENT_HELLO, w.vec())) return fail(L"Falha ao enviar o hello.");
     }
 
@@ -267,6 +268,17 @@ void ClientSession::handleMessage(uint16_t type, std::vector<uint8_t>& payload, 
             if (!applyH264(payload)) {
                 keepGoing = false;
                 if (closeReason_.empty()) closeReason_ = L"Erro ao decodificar o vídeo H.264 recebido.";
+                return;
+            }
+            ++statFrames_;
+            statBytes_ += payload.size();
+            if (cb_.onFrame) cb_.onFrame();
+            return;
+        }
+        case proto::MSG_EXACT_TILES: {
+            if (!applyExact(payload)) {
+                keepGoing = false;
+                closeReason_ = L"Erro ao decodificar a imagem recebida.";
                 return;
             }
             ++statFrames_;
@@ -447,7 +459,6 @@ bool ClientSession::applyFrame(std::vector<uint8_t>& payload) {
     if (!r.u32(frameId) || !r.u32(w) || !r.u32(h) || !r.u16(target) || !r.u16(tileCount) || !r.u8(flags) || !r.u8(res1) || !r.u16(res2)) return false;
     (void)frameId;
     if (w == 0 || h == 0 || w > 16384 || h > 16384 || uint64_t(w) * h > 40000000ull) return false;
-    const int maxTile = std::max(64, info_.tileSize * 2);
     bool reset = (flags & proto::FF_FULL) != 0;
     // rxFrame_ is owned exclusively by the receive thread until published as an immutable snapshot.
     if (reset || !rxFrame_ || rxW_ != int(w) || rxH_ != int(h)) {
@@ -455,7 +466,19 @@ bool ClientSession::applyFrame(std::vector<uint8_t>& payload) {
         rxW_ = int(w);
         rxH_ = int(h);
     }
-    for (uint16_t i = 0; i < tileCount; ++i) {
+    if (!readTiles(r, tileCount, int(w), int(h), rxFrame_->data())) return false;
+    auto snap = freeFrame(rxFrame_->size());
+    memcpy(snap->data(), rxFrame_->data(), rxFrame_->size());
+    canvasCurrent_ = false;
+    publishFrame(std::move(snap), target, false);
+    return true;
+}
+
+// Draws count tiles, which must be all that is left in r, on a w x h BGRA picture.
+bool ClientSession::readTiles(net::ByteReader& r, int count, int iw, int ih, uint8_t* dst) {
+    const uint32_t w = uint32_t(iw), h = uint32_t(ih);
+    const int maxTile = std::max(64, info_.tileSize * 2);
+    for (int i = 0; i < count; ++i) {
         uint16_t x = 0, y = 0, tw = 0, th = 0;
         uint8_t codec = 0, reserved = 0;
         uint32_t dataSize = 0;
@@ -480,14 +503,47 @@ bool ClientSession::applyFrame(std::vector<uint8_t>& payload) {
         }
         size_t stride = size_t(w) * 4;
         size_t rowBytes = size_t(tw) * 4;
-        uint8_t* dstBase = rxFrame_->data() + size_t(y) * stride + size_t(x) * 4;
+        uint8_t* dstBase = dst + size_t(y) * stride + size_t(x) * 4;
         for (uint16_t row = 0; row < th; ++row) {
             memcpy(dstBase + size_t(row) * stride, pixels + size_t(row) * rowBytes, rowBytes);
         }
     }
-    if (r.remaining() != 0) return false;
-    auto snap = freeFrame(rxFrame_->size());
-    memcpy(snap->data(), rxFrame_->data(), rxFrame_->size());
+    return r.remaining() == 0;
+}
+
+void ClientSession::ackFrame(uint32_t frameId) {
+    net::ByteWriter aw;
+    aw.u32(frameId);
+    channel_.sendMsg(proto::MSG_FRAME_ACK, aw.vec());
+}
+
+// Brings the canvas up to date with the picture on screen. False when there is no picture of this size yet.
+bool ClientSession::prepareCanvas(int w, int h) {
+    if (rxW_ != w || rxH_ != h || !presentFrame_) return false; // only this thread replaces presentFrame_
+    const size_t bytes = size_t(w) * h * 4;
+    if (canvasCurrent_ && canvas_.size() == bytes) return true;
+    canvas_.resize(bytes);
+    const uint8_t* src = presentFrame_->data();
+    if (presentNv12_) h264::nv12ToBgra(src, w, src + size_t(w) * h, (w + 1) / 2 * 2, w, h, canvas_.data(), w * 4);
+    else memcpy(canvas_.data(), src, bytes);
+    canvasCurrent_ = true;
+    return true;
+}
+
+bool ClientSession::applyExact(std::vector<uint8_t>& payload) {
+    net::ByteReader r(payload);
+    uint32_t frameId = 0, w = 0, h = 0;
+    uint16_t target = 0, tileCount = 0;
+    if (!r.u32(frameId) || !r.u32(w) || !r.u32(h) || !r.u16(target) || !r.u16(tileCount)) return false;
+    if (w == 0 || h == 0 || w > 16384 || h > 16384 || uint64_t(w) * h > 40000000ull) return false;
+    ackFrame(frameId);
+    if (!prepareCanvas(int(w), int(h))) { // the video before it could not be decoded: start over
+        requestKeyframe();
+        return true;
+    }
+    if (!readTiles(r, tileCount, int(w), int(h), canvas_.data())) return false;
+    auto snap = freeFrame(canvas_.size());
+    memcpy(snap->data(), canvas_.data(), canvas_.size());
     publishFrame(std::move(snap), target, false);
     return true;
 }
@@ -534,12 +590,10 @@ bool ClientSession::applyH264(std::vector<uint8_t>& payload) {
     if (!r.u32(frameId) || !r.u32(w) || !r.u32(h) || !r.u32(cw) || !r.u32(ch) || !r.u16(target) || !r.u8(flags) || !r.u8(reserved)) return false;
     if (w == 0 || h == 0 || w > 16384 || h > 16384 || uint64_t(w) * h > 40000000ull) return false;
     if (cw < w || ch < h || cw > w + 64 || ch > h + 64) return false;
-    {
-        // Acknowledge on receipt, before decoding: the server measures network delay, not our decode time.
-        net::ByteWriter aw;
-        aw.u32(frameId);
-        channel_.sendMsg(proto::MSG_FRAME_ACK, aw.vec());
-    }
+    ackFrame(frameId); // on receipt, before decoding: the server measures network delay, not our decode time
+    const uint8_t* keep = nullptr;
+    const int cols = (int(w) + proto::kTileSize - 1) / proto::kTileSize, rows = (int(h) + proto::kTileSize - 1) / proto::kTileSize;
+    if ((flags & proto::H264_KEEP) && !r.view(keep, (size_t(cols) * rows + 7) / 8)) return false;
     size_t len = r.remaining();
     const uint8_t* au = nullptr;
     if (len == 0 || !r.view(au, len)) return false;
@@ -558,10 +612,11 @@ bool ClientSession::applyH264(std::vector<uint8_t>& payload) {
         requestKeyframe(); // P-frames are useless until the decoder has seen an IDR
         return true;
     }
+    if (keep && !prepareCanvas(int(w), int(h))) keep = nullptr;
     rxFrame_.reset(); // tiles restart from a full frame if the host ever leaves H.264
     rxW_ = int(w);
     rxH_ = int(h);
-    const bool nv12 = nv12Out_.load();
+    const bool nv12 = nv12Out_.load() && !keep;
     auto frame = freeFrame(nv12 ? h264::nv12Size(int(w), int(h)) : size_t(w) * h * 4);
     bool got = false;
     if (!decoder_->decode(au, len, int(w), int(h), frame->data(), got, nv12)) {
@@ -575,7 +630,24 @@ bool ClientSession::applyH264(std::vector<uint8_t>& payload) {
         decoderNeedsKey_ = false;
         keyRequested_ = false;
     }
-    if (got) publishFrame(std::move(frame), target, nv12);
+    if (!got) return true;
+    if (keep) {
+        // Exact tiles stay as they are; the others take the video, in the picture shown and in the canvas alike.
+        const size_t stride = size_t(w) * 4;
+        for (int y = 0; y < int(h); ++y) {
+            const int ty = y / proto::kTileSize;
+            for (int tx = 0; tx < cols; ++tx) {
+                const size_t i = size_t(ty) * cols + tx;
+                const size_t at = size_t(y) * stride + size_t(tx) * proto::kTileSize * 4;
+                const size_t n = size_t(std::min(proto::kTileSize, int(w) - tx * proto::kTileSize)) * 4;
+                if (keep[i / 8] & (1u << (i % 8))) memcpy(frame->data() + at, canvas_.data() + at, n);
+                else memcpy(canvas_.data() + at, frame->data() + at, n);
+            }
+        }
+    } else {
+        canvasCurrent_ = false;
+    }
+    publishFrame(std::move(frame), target, nv12);
     return true;
 }
 

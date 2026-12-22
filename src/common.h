@@ -43,11 +43,19 @@ struct Config {
     bool clipboardSync = true;
     bool keepAwake = true;
     bool gpuEncode = false;
+    bool sharp = true;
     bool nativeResolution = false;
     std::string hostPassword;
     std::string lastHost;
     int lastPort = 47890;
     std::string lastPassword; // plaintext in memory, DPAPI in file
+    // Last computer that accepted a connection (lastHost is whatever was typed last, even if it failed).
+    std::string recentName; // as reported by that computer
+    std::string recentHost;
+    int recentPort = 47890;
+    std::string recentPassword; // only with rememberClientPassword; DPAPI in file
+
+    void setRecent(const std::string& name, const std::string& host, int port, const std::string& password);
 
     void load();
     void save() const;

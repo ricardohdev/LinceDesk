@@ -608,11 +608,24 @@ bool Encoder::setBitrate(int kbps) {
     return SUCCEEDED(setU32(p_->api, kMeanBitRate, UINT32(kbps) * 1000u));
 }
 
+void Encoder::convert(const uint8_t* bgra, int stride, std::vector<uint8_t>& nv12) const {
+    const Impl& m = *p_;
+    const size_t ySize = size_t(m.cw) * m.ch;
+    nv12.resize(ySize + ySize / 2);
+    bgraToNv12(bgra, stride, m.w, m.h, nv12.data(), m.cw, nv12.data() + ySize, m.cw, m.cw, m.ch);
+}
+
 bool Encoder::encode(const uint8_t* bgra, int stride, bool forceKey, std::vector<uint8_t>& out, bool& isKey) {
+    std::vector<uint8_t> nv12;
+    if (p_->mft) convert(bgra, stride, nv12);
+    return encodeNv12(nv12, forceKey, out, isKey);
+}
+
+bool Encoder::encodeNv12(const std::vector<uint8_t>& nv12, bool forceKey, std::vector<uint8_t>& out, bool& isKey) {
     Impl& m = *p_;
     out.clear();
     isKey = false;
-    if (!m.mft) return false;
+    if (!m.mft || nv12.size() != size_t(m.cw) * m.ch * 3 / 2) return false;
     if (forceKey && m.api) setU32(m.api, kForceKey, 1);
 
     const DWORD ySize = DWORD(m.cw) * DWORD(m.ch);
@@ -621,7 +634,7 @@ bool Encoder::encode(const uint8_t* bgra, int stride, bool forceKey, std::vector
     if (!sample) return false;
     BYTE* dst = nullptr;
     if (FAILED(buf->Lock(&dst, nullptr, nullptr))) { buf->Release(); sample->Release(); return false; }
-    bgraToNv12(bgra, stride, m.w, m.h, dst, m.cw, dst + ySize, m.cw, m.cw, m.ch);
+    memcpy(dst, nv12.data(), nv12.size());
     buf->Unlock();
     buf->SetCurrentLength(ySize + ySize / 2);
     buf->Release();

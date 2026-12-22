@@ -235,7 +235,7 @@ void Config::load() {
     std::wstring path = getAppDataDir() + L"\\config.ini";
     std::ifstream f(std::filesystem::path(path), std::ios::binary);
     std::string line;
-    std::string hostEnc, clientEnc;
+    std::string hostEnc, clientEnc, recentEnc;
     while (std::getline(f, line)) {
         size_t eq = line.find('=');
         if (eq == std::string::npos) continue;
@@ -252,9 +252,14 @@ void Config::load() {
             else if (k == "clipboardSync") clipboardSync = (v == "1");
             else if (k == "keepAwake") keepAwake = (v == "1");
             else if (k == "gpuEncode") gpuEncode = (v == "1");
+            else if (k == "sharp") sharp = (v == "1");
             else if (k == "nativeResolution") nativeResolution = (v == "1");
             else if (k == "lastHost") lastHost = v;
             else if (k == "lastPort") lastPort = std::stoi(v);
+            else if (k == "recentName") recentName = v;
+            else if (k == "recentHost") recentHost = v;
+            else if (k == "recentPort") recentPort = std::stoi(v);
+            else if (k == "recentPassEnc") recentEnc = v;
             else if (k == "hostPassEnc") hostEnc = v;
             else if (k == "clientPassEnc") clientEnc = v;
         } catch (...) {}
@@ -264,7 +269,22 @@ void Config::load() {
     if (fps != 10 && fps != 15 && fps != 24 && fps != 30 && fps != 60) fps = 30;
     hostPassword = unprotectSecret(hostEnc);
     if (hostPassword.size() < 6) hostPassword = generatePassword(12);
-    if (rememberClientPassword) lastPassword = unprotectSecret(clientEnc);
+    if (recentPort < 1024 || recentPort > 65535) recentPort = 47890;
+    if (rememberClientPassword) {
+        lastPassword = unprotectSecret(clientEnc);
+        recentPassword = unprotectSecret(recentEnc);
+    }
+}
+
+void Config::setRecent(const std::string& name, const std::string& host, int port, const std::string& password) {
+    // The name comes from the other computer: control characters would let it write other lines of the file.
+    std::wstring clean;
+    for (wchar_t c : wide(name)) if (c >= 32 && c != 127 && clean.size() < 64) clean += c;
+    recentName = trim(utf8(clean));
+    if (recentName.empty()) recentName = host;
+    recentHost = host;
+    recentPort = port;
+    recentPassword = rememberClientPassword ? password : std::string();
 }
 
 void Config::save() const {
@@ -280,10 +300,15 @@ void Config::save() const {
     f << "rememberClientPassword=" << (rememberClientPassword ? 1 : 0) << "\r\n";
     f << "clipboardSync=" << (clipboardSync ? 1 : 0) << "\r\n";
     f << "keepAwake=" << (keepAwake ? 1 : 0) << "\r\n";
+    f << "sharp=" << (sharp ? 1 : 0) << "\r\n";
     f << "gpuEncode=" << (gpuEncode ? 1 : 0) << "\r\n";
     f << "nativeResolution=" << (nativeResolution ? 1 : 0) << "\r\n";
     f << "lastHost=" << lastHost << "\r\n";
     f << "lastPort=" << lastPort << "\r\n";
+    f << "recentName=" << recentName << "\r\n";
+    f << "recentHost=" << recentHost << "\r\n";
+    f << "recentPort=" << recentPort << "\r\n";
+    f << "recentPassEnc=" << (rememberClientPassword ? protectSecret(recentPassword) : std::string()) << "\r\n";
     f << "hostPassEnc=" << protectSecret(hostPassword) << "\r\n";
     f << "clientPassEnc=" << (rememberClientPassword ? protectSecret(lastPassword) : std::string()) << "\r\n";
 }
@@ -291,7 +316,7 @@ void Config::save() const {
 std::string Config::toServiceText() const {
     std::ostringstream o;
     o << "port=" << port << "\nfps=" << fps << "\nmonitor=" << monitor << "\nrequireApproval=" << requireApproval
-      << "\nclipboardSync=" << clipboardSync << "\nkeepAwake=" << keepAwake << "\ngpuEncode=" << gpuEncode
+      << "\nclipboardSync=" << clipboardSync << "\nkeepAwake=" << keepAwake << "\ngpuEncode=" << gpuEncode << "\nsharp=" << sharp
       << "\nnativeResolution=" << nativeResolution << "\npassword=" << hostPassword << "\nend\n";
     return o.str();
 }
@@ -315,6 +340,7 @@ bool Config::fromServiceText(const std::string& text) {
         else if (k == "clipboardSync") clipboardSync = n != 0;
         else if (k == "keepAwake") keepAwake = n != 0;
         else if (k == "gpuEncode") gpuEncode = n != 0;
+        else if (k == "sharp") sharp = n != 0;
         else if (k == "nativeResolution") nativeResolution = n != 0;
     }
     return complete && port >= 1024 && port <= 65535 && hostPassword.size() >= 6;
@@ -425,5 +451,5 @@ bool restartAsAdmin() {
 }
 
 std::wstring exeVersionString() {
-    return L"1.0.0-beta8";
+    return L"1.0.0-beta9";
 }

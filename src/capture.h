@@ -89,5 +89,6 @@ private:
     int synthPhase_ = 0;
     int synthPan_ = 0;
     std::vector<uint8_t> synthBg_;
+    std::vector<uint8_t> synthCad_; // still CAD drawing, rendered once so that tests do not measure its cost
     GrabResult grabSynthetic();
 };

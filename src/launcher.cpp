@@ -24,6 +24,7 @@ constexpr float kCardFY = 466.0f, kCardFH = 164.0f;
 constexpr float kCardCY = 96.0f, kCardCH = 316.0f;
 constexpr float kCardDY = 426.0f, kCardDH = 178.0f;
 constexpr float kClientX = 366.0f, kClientW = 580.0f, kClientY = 108.0f, kClientH = 384.0f;
+constexpr float kRecentY = 506.0f, kRecentH = 104.0f;
 
 float computeScaleForWorkArea(const RECT& work, float dpiScale) {
     float sx = float(work.right - work.left - 24) / kWinW;
@@ -225,6 +226,7 @@ void LauncherWindow::layout() {
     setHit(H_HOST_ADMIN, kRightX + kRightW - 124, 616, 124, 30);
     setHit(H_HOST_RDP, 696, 28, 356, 38);
     setHit(H_CLIENT_CONNECT, kClientX + 28, kClientY + 266, 524, 46);
+    setHit(H_CLIENT_RECENT, kClientX, kRecentY, kClientW, kRecentH);
     setHit(H_CLIENT_REMEMBER, kClientX + 28, kClientY + 229, 330, 26);
     setHit(H_CLIENT_SHOWPASS, kClientX + kClientW - 28 - 84, kClientY + 156, 84, 20);
 
@@ -273,6 +275,7 @@ bool LauncherWindow::hitEnabled(int id) const {
         case H_HOST_ADMIN: return !isAdmin();
         case H_HOST_RDP: return rdpWarning_;
         case H_CLIENT_CONNECT: return !connecting_;
+        case H_CLIENT_RECENT: return !connecting_ && !cfg_.recentHost.empty();
         default: return true;
     }
 }
@@ -475,6 +478,7 @@ void LauncherWindow::startHost() {
     opt.clipboard = cfg_.clipboardSync;
     opt.keepAwake = cfg_.keepAwake;
     opt.gpuEncode = cfg_.gpuEncode;
+    opt.sharp = cfg_.sharp;
     opt.nativeResolution = cfg_.nativeResolution;
     std::wstring err;
     if (!server_.start(opt, hwnd_, err)) {
@@ -553,6 +557,14 @@ void LauncherWindow::toggleGpuEncode() {
     cfg_.save();
     addLog(0, cfg_.gpuEncode ? L"Vídeo codificado pela placa de vídeo, se ela for compatível: menos processador, um pouco mais de atraso."
                              : L"Vídeo codificado pelo processador.", true);
+}
+
+void LauncherWindow::toggleSharp() {
+    cfg_.sharp = !cfg_.sharp;
+    server_.setSharp(cfg_.sharp);
+    cfg_.save();
+    addLog(0, cfg_.sharp ? L"Nitidez para CAD: a imagem fica exata onde a tela está parada ou muda pouco."
+                         : L"Nitidez para CAD desligada: a imagem usa só vídeo comprimido.", true);
 }
 
 void LauncherWindow::toggleNativeResolution() {
@@ -698,6 +710,7 @@ void LauncherWindow::doConnect() {
     cfg_.save();
     if (connectThread_.joinable()) connectThread_.join();
     std::string hostU = utf8(host), passU = utf8(pass);
+    connectPassword_ = passU;
     HWND h = hwnd_;
     connectThread_ = std::thread([h, hostU, passU, port] {
         auto* res = new ConnectResult();
@@ -716,10 +729,27 @@ void LauncherWindow::doConnect() {
     InvalidateRect(hwnd_, nullptr, FALSE);
 }
 
+// Fills the form with the last computer and connects; without a saved password it only asks for it.
+void LauncherWindow::connectRecent() {
+    if (connecting_ || cfg_.recentHost.empty()) return;
+    suppressEditEvents_ = true;
+    SetWindowTextW(edits_[EDIT_CLIENT_IP - EDIT_HOST_PORT], wide(cfg_.recentHost).c_str());
+    SetWindowTextW(edits_[EDIT_CLIENT_PORT - EDIT_HOST_PORT], std::to_wstring(cfg_.recentPort).c_str());
+    SetWindowTextW(edits_[EDIT_CLIENT_PASS - EDIT_HOST_PORT], wide(cfg_.recentPassword).c_str());
+    suppressEditEvents_ = false;
+    clientError_.clear();
+    if (cfg_.recentPassword.empty()) SetFocus(edits_[EDIT_CLIENT_PASS - EDIT_HOST_PORT]);
+    else doConnect();
+}
+
 void LauncherWindow::finishConnect(ConnectResult* res) {
     if (connectThread_.joinable()) connectThread_.join();
     connecting_ = false;
+    const std::string password = std::move(connectPassword_);
+    connectPassword_.clear();
     if (res->session) {
+        cfg_.setRecent(utf8(res->info.hostName), utf8(connectHostText_), connectPort_, password);
+        cfg_.save();
         std::wstring address = connectHostText_ + L":" + std::to_wstring(connectPort_);
         HWND owner = hwnd_;
         viewer_.reset();
@@ -827,6 +857,7 @@ void LauncherWindow::showTrayMenu() {
     else AppendMenuW(m, MF_STRING, 2, server_.isRunning() ? L"Parar servidor" : L"Iniciar servidor");
     AppendMenuW(m, MF_STRING | (serviceOn() ? MF_CHECKED : 0), 7, L"Acesso também na tela de login e avisos do Windows (serviço)");
     AppendMenuW(m, MF_STRING | (cfg_.keepAwake ? MF_CHECKED : 0), 4, L"Manter este PC acordado com o servidor ativo");
+    AppendMenuW(m, MF_STRING | (cfg_.sharp ? MF_CHECKED : 0), 9, L"Nitidez para CAD (imagem exata quando a tela para)");
     AppendMenuW(m, MF_STRING | (cfg_.gpuEncode ? MF_CHECKED : 0), 5, L"Usar a placa de vídeo para transmitir (menos CPU)");
     AppendMenuW(m, MF_STRING | (cfg_.nativeResolution ? MF_CHECKED : 0), 6, L"Transmitir na resolução nativa (telas acima de 1080p)");
     AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
@@ -847,6 +878,7 @@ void LauncherWindow::showTrayMenu() {
     else if (cmd == 6) toggleNativeResolution();
     else if (cmd == 7) toggleService();
     else if (cmd == 8) applyService();
+    else if (cmd == 9) toggleSharp();
 }
 
 void LauncherWindow::handleTray(WPARAM, LPARAM lParam) {
@@ -1340,6 +1372,19 @@ void LauncherWindow::paintClient(Graphics& g, float, float) {
         drawText(g, L"A senha é exibida na tela “Este computador” do PC remoto.", RectF(x + 28, y + 327, 524, 20), 11.5f, col(kTextMute), F_REG, 0, 0, true);
     }
 
+    if (!cfg_.recentHost.empty()) {
+        const bool hov = hover_ == H_CLIENT_RECENT;
+        drawCard(g, x, kRecentY, w, kRecentH, L"ÚLTIMO COMPUTADOR ACESSADO");
+        if (hov) drawRound(g, RectF(x, kRecentY, w, kRecentH), 14.0f, col(kPrimary), 1.5f);
+        drawGlyph(g, 0xE7F4, RectF(x + 24, kRecentY + 44, 36, 36), 26.0f, col(kPrimaryText), 1, 1);
+        drawText(g, wide(cfg_.recentName), RectF(x + 74, kRecentY + 38, 330, 26), 17.0f, col(kText), F_BOLD, 0, 0, true, L"Segoe UI Semibold");
+        std::wstring sub = wide(cfg_.recentHost) + L":" + std::to_wstring(cfg_.recentPort);
+        if (cfg_.recentPassword.empty()) sub += L"  •  pede a senha";
+        drawText(g, sub, RectF(x + 74, kRecentY + 65, 330, 18), 11.5f, col(kTextDim), F_REG, 0, 0, true);
+        drawButton(g, x + w - 28 - 124, kRecentY + 44, 124, 36, L"Reconectar", hov, !connecting_, 0, 12.5f);
+        return;
+    }
+
     // Tips card
     drawCard(g, x, 506, w, 130, L"COMO FUNCIONA");
     const wchar_t* tips[3] = {
@@ -1553,10 +1598,11 @@ LRESULT LauncherWindow::proc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) 
                 case H_HOST_ADMIN: elevate(); break;
                 case H_HOST_RDP: showRdpBannerInfo(); break;
                 case H_CLIENT_CONNECT: doConnect(); break;
+                case H_CLIENT_RECENT: connectRecent(); break;
                 case H_CLIENT_REMEMBER: {
                     cfg_.rememberClientPassword = !cfg_.rememberClientPassword;
                     if (cfg_.rememberClientPassword) cfg_.lastPassword = utf8(editText(edits_[EDIT_CLIENT_PASS - EDIT_HOST_PORT]));
-                    else cfg_.lastPassword.clear();
+                    else { cfg_.lastPassword.clear(); cfg_.recentPassword.clear(); }
                     cfg_.save();
                     break;
                 }

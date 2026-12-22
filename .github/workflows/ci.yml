@@ -41,7 +41,7 @@ jobs:
         shell: cmd
         run: |
           set "PATH=%W64DEVKIT%\bin;%PATH%"
-          make -j4 tests/test_core.exe tests/test_h264.exe tests/test_integration.exe tests/test_service.exe && make test
+          make -j4 tests/test_core.exe tests/test_h264.exe tests/test_integration.exe tests/test_service.exe tests/test_sharp.exe && make test
 
       - name: Windows service (install, connect, remove)
         shell: cmd

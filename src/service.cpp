@@ -590,6 +590,7 @@ int runAgent(HANDLE stop) {
     opt.clipboard = cfg.clipboardSync;
     opt.keepAwake = cfg.keepAwake;
     opt.gpuEncode = cfg.gpuEncode;
+    opt.sharp = cfg.sharp;
     opt.nativeResolution = cfg.nativeResolution;
 
     uint64_t retryAt = 0;

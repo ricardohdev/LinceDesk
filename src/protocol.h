@@ -47,6 +47,8 @@ enum MsgType : uint16_t {
     MSG_FRAME_ACK = 18,     // C->S : u32 frameId (sent on receipt; drives congestion control)
     MSG_REQUEST_KEYFRAME = 19, // C->S : decoder (re)started and needs an IDR frame
     MSG_CURSOR = 20,        // S->C : u8 CursorKind, then u16 system cursor id, or u16 w, h, hotX, hotY + w*h BGRA
+    MSG_EXACT_TILES = 22,   // S->C : u32 frameId, u32 w, u32 h, u16 target, u16 tileCount, tiles as in MSG_VIDEO_FRAME; lossless, drawn over
+                            // the current picture and acknowledged with MSG_FRAME_ACK (ids shared with MSG_VIDEO_H264)
     MSG_FILE_ACK = 21,      // both : u32 id (one per MSG_FILE_CHUNK, after it was written to disk)
 };
 
@@ -55,6 +57,7 @@ enum ClientCaps : uint32_t {
     CAP_H264 = 1,
     CAP_CURSOR = 2, // understands MSG_CURSOR
     CAP_FILE_ACK = 4, // acknowledges MSG_FILE_CHUNK
+    CAP_EXACT = 8, // understands MSG_EXACT_TILES and H264_KEEP
 };
 
 enum CursorKind : uint8_t {
@@ -67,6 +70,7 @@ constexpr int kMaxCursorSize = 256;
 // Flags of MSG_VIDEO_H264.
 enum H264FrameFlags : uint8_t {
     H264_KEY = 1,
+    H264_KEEP = 2, // a bitmap (1 bit per kTileSize tile, row by row) precedes the access unit: set tiles are already exact, keep them
 };
 
 enum MouseAction : uint8_t {

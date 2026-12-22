@@ -253,6 +253,38 @@ static inline void putPx(uint8_t* p, uint8_t b, uint8_t g, uint8_t r) { p[0] = b
 ScreenCapturer::GrabResult ScreenCapturer::grabSynthetic() {
     const int w = w_, h = h_;
     const uint8_t* bg = synthBg_.data();
+    // Tests of the exact picture: a CAD-like drawing that is panned, crossed by a moving crosshair, or still.
+    wchar_t mode[16] = {};
+    if (GetEnvironmentVariableW(L"LINCEDESK_SYNTHETIC_CAD", mode, 16) > 0) {
+        const bool pan = wcscmp(mode, L"pan") == 0;
+        synthPan_ = pan ? (synthPan_ + 7) % w : 0;
+        const bool render = synthCad_.size() != size_t(w) * h * 4;
+        if (render) synthCad_.resize(size_t(w) * h * 4);
+        for (int sy = 0; render && sy < h; ++sy) {
+            for (int sx = 0; sx < w; ++sx) {
+                uint8_t* p = synthCad_.data() + (size_t(sy) * w + sx) * 4;
+                putPx(p, 48, 40, 33);
+                if (sx % 40 == 0 || sy % 40 == 0) putPx(p, 66, 58, 51);
+                if ((sx * 3 + sy * 2) % 211 == 0) putPx(p, 0, 0, 255);
+                if ((sx + sy * 3) % 173 == 0) putPx(p, 255, 255, 0);
+                if (((sx - w / 2) * (sx - w / 2) + (sy - h / 2) * (sy - h / 2)) / 900 % 30 == 7) putPx(p, 0, 255, 255);
+                if (sy % 97 < 9 && sx % 300 < 90 && ((sx * 7) ^ (sy * 13)) % 5 < 2) putPx(p, 255, 255, 255); // text-like
+            }
+        }
+        for (int y = 0; y < h; ++y) {
+            const uint8_t* row = synthCad_.data() + size_t(pan ? (y + synthPan_ / 2) % h : y) * w * 4;
+            uint8_t* o = buffer_.data() + size_t(y) * w * 4;
+            memcpy(o, row + size_t(synthPan_) * 4, size_t(w - synthPan_) * 4);
+            memcpy(o + size_t(w - synthPan_) * 4, row, size_t(synthPan_) * 4);
+        }
+        if (wcscmp(mode, L"cross") == 0) {
+            const int cx = (synthPhase_ * 11) % w, cy = (synthPhase_ * 7) % h;
+            for (int x = 0; x < w; ++x) putPx(buffer_.data() + (size_t(cy) * w + x) * 4, 255, 255, 255);
+            for (int y = 0; y < h; ++y) putPx(buffer_.data() + (size_t(y) * w + cx) * 4, 255, 255, 255);
+        }
+        ++synthPhase_;
+        return GrabResult::Updated;
+    }
     // Pan benchmark: shift the whole desktop image horizontally a few pixels each frame (~all tiles change).
     if (GetEnvironmentVariableW(L"LINCEDESK_SYNTHETIC_PAN", nullptr, 0) > 0) {
         synthPan_ = (synthPan_ + 7) % w;

@@ -93,6 +93,27 @@ public:
         return true;
     }
 
+    // Same without waiting. Always lets one item through when nothing is in flight.
+    bool tryAcquire(size_t n) {
+        std::lock_guard<std::mutex> lk(mx_);
+        if (inFlight_ > 0 && inFlight_ + n > window_) return false;
+        inFlight_ += n;
+        sent_.push_back({ n, net::nowUs() });
+        return true;
+    }
+
+    size_t room() {
+        std::lock_guard<std::mutex> lk(mx_);
+        return inFlight_ == 0 ? window_ : (inFlight_ < window_ ? window_ - inFlight_ : 0);
+    }
+
+    // Forgets what is in flight (its acknowledgements will not be matched any more).
+    void forget() {
+        std::lock_guard<std::mutex> lk(mx_);
+        sent_.clear();
+        inFlight_ = 0;
+    }
+
     void onAck() {
         std::lock_guard<std::mutex> lk(mx_);
         if (sent_.empty()) return;

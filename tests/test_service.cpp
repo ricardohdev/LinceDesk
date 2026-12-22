@@ -62,6 +62,25 @@ static int agentTest() {
         expect(!saved.empty() && saved.find("agente=teste") == std::string::npos, "password not stored in plain text");
     }
 
+    {
+        Config c;
+        c.setRecent("SALA\r\nport=1\t", "192.168.0.50", 47999, "senha-recente");
+        expect(c.recentPassword.empty(), "recent password only kept when asked to");
+        c.rememberClientPassword = true;
+        c.port = 47914;
+        c.hostPassword = cfg.hostPassword;
+        c.setRecent("SALA\r\nport=1\t", "192.168.0.50", 47999, "senha-recente");
+        c.save();
+        Config l;
+        l.load();
+        expect(l.recentName == "SALAport=1" && l.recentHost == "192.168.0.50" && l.recentPort == 47999 &&
+               l.recentPassword == "senha-recente" && l.port == 47914, "recent computer saved; its name cannot add settings");
+        std::ifstream f(dir / "config.ini", std::ios::binary);
+        const std::string saved((std::istreambuf_iterator<char>(f)), {});
+        expect(saved.find("senha-recente") == std::string::npos, "recent password not stored in plain text");
+    }
+    cfg.save();
+
     desktop::enableFollow();
     expect(!desktop::sync(), "already on the input desktop");
     HANDLE stop = CreateEventW(nullptr, TRUE, FALSE, nullptr);

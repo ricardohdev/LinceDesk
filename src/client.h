@@ -104,6 +104,10 @@ private:
     void handleMessage(uint16_t type, std::vector<uint8_t>& payload, bool& keepGoing);
     bool applyFrame(std::vector<uint8_t>& payload);
     bool applyH264(std::vector<uint8_t>& payload);
+    bool applyExact(std::vector<uint8_t>& payload);
+    bool readTiles(net::ByteReader& r, int count, int w, int h, uint8_t* dst);
+    void ackFrame(uint32_t frameId);
+    bool prepareCanvas(int w, int h);
     void publishFrame(std::shared_ptr<std::vector<uint8_t>> frame, int target, bool nv12);
     std::shared_ptr<std::vector<uint8_t>> freeFrame(size_t bytes);
     void handleFileMessage(uint16_t type, std::vector<uint8_t>& payload);
@@ -141,6 +145,9 @@ private:
     std::shared_ptr<std::vector<uint8_t>> rxFrame_;
     std::shared_ptr<std::vector<uint8_t>> presentFrame_;
     bool presentNv12_ = false;
+    // BGRA picture that exact tiles are drawn on (receive thread). Out of date while plain video frames arrive.
+    std::vector<uint8_t> canvas_;
+    bool canvasCurrent_ = false;
     uint64_t presentSerial_ = 0;
     std::atomic<bool> nv12Out_{false};
     int rxW_ = 0, rxH_ = 0; // rx thread only

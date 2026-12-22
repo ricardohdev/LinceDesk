@@ -21,6 +21,7 @@ struct ServerOptions {
     bool clipboard = true;  // share clipboard text with the client
     bool keepAwake = true;  // keep the PC and display on while the server waits (always on during a session)
     bool nativeResolution = false; // stream screens larger than 1920x1080 without downscaling
+    bool sharp = true; // lossless picture wherever the screen is still or changes little (CAD, text)
     bool gpuEncode = false; // encode on the video card: less CPU, some more delay
 };
 
@@ -57,6 +58,7 @@ public:
     void setPassword(const std::string& password);
     void setClipboardEnabled(bool v) { clipboard_ = v; }
     void setGpuEncode(bool v) { gpuEncode_ = v; } // applies to the current session too
+    void setSharp(bool v) { sharp_ = v; } // same
     void setNativeResolution(bool v) { nativeRes_ = v; } // same
     void setKeepAwake(bool v); // UI thread (the execution state belongs to the calling thread)
 
@@ -81,6 +83,7 @@ private:
     std::atomic<bool> requireApproval_{false};
     std::atomic<bool> gpuEncode_{false};
     std::atomic<bool> nativeRes_{false};
+    std::atomic<bool> sharp_{true};
     std::atomic<bool> clipboard_{true};
     ServerOptions opt_;
     HWND notify_ = nullptr;

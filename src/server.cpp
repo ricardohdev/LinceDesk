@@ -4,6 +4,7 @@
 #include "codec.h"
 #include "input.h"
 #include "common.h"
+#include "lane.h"
 #include "h264.h"
 #include "scaler.h"
 #include "filelane.h"
@@ -94,6 +95,7 @@ public:
         // The pre-session handshake channel consumed MSG_CLIENT_HELLO as c2s record #0.
         channel_.setRecvSeq(1);
         window_.enable((clientCaps_ & proto::CAP_FILE_ACK) != 0);
+        exactWindow_.enable(true);
     }
 
     ~Session() {
@@ -658,6 +660,7 @@ private:
             SentFrame f = unacked_.front();
             if (int32_t(f.id - id) > 0) break;
             unacked_.pop_front();
+            if (f.exact) { exactWindow_.onAck(); continue; }
             if (f.id == id) {
                 ackDelaySumUs_ += now - f.sentUs;
                 ++ackCount_;
@@ -687,7 +690,8 @@ private:
         uint64_t lastPing = 0;
         int capFailCount = 0;
         bool profile = GetEnvironmentVariableW(L"LINCEDESK_PROFILE", nullptr, 0) > 0;
-        uint64_t profStart = net::nowUs(), profGrab = 0, profHash = 0, profSend = 0, profTiles = 0, profBytes = 0, profFrames = 0;
+        uint64_t profStart = net::nowUs(), profGrab = 0, profHash = 0, profSend = 0, profFrames = 0;
+        std::atomic<uint64_t> profTiles{0}, profBytes{0}, profEnc{0}, profNet{0}; // the encoder thread adds to these
         std::wstring lastBackend;
         unsigned hwThreads = std::thread::hardware_concurrency();
         if (hwThreads == 0) hwThreads = 2;
@@ -717,7 +721,8 @@ private:
         // ---------------- H.264 with congestion-controlled bitrate ----------------
         const bool clientH264 = (clientCaps_ & proto::CAP_H264) != 0;
         h264::Encoder enc;
-        bool seenGpu = server_->gpuEncode_.load(), seenNative = server_->nativeRes_.load();
+        Lane encLane; // the only thread that uses enc
+        bool seenGpu = server_->gpuEncode_.load(), seenNative = server_->nativeRes_.load(), seenSharp = server_->sharp_.load();
         bool encGpu = false; // what the user asked for when enc was created
         bool h264Active = false, h264Failed = false, haveEncoded = false;
         int bitrateKbps = 0;
@@ -727,6 +732,7 @@ private:
         int refinesLeft = 0;
         uint32_t h264FrameId = 0;
         std::vector<uint8_t> au;
+        bool lastH264Key = false;
         uint64_t ctlWindowStartUs = net::nowUs(), ctlBytes = 0, lastDecreaseUs = 0;
         uint64_t baseDelayUs = UINT64_MAX, baseResetUs = net::nowUs();
 
@@ -769,13 +775,14 @@ private:
             bitrateKbps = std::clamp(bitrateKbps, minKbps, maxKbps);
             std::wstring err;
             encGpu = server_->gpuEncode_.load();
-            bool ok = enc.init(w, h, fps_, bitrateKbps, err, encGpu);
+            bool ok = false;
+            encLane.run([&] { ok = enc.init(w, h, fps_, bitrateKbps, err, encGpu); });
             if (!ok && larger) {
                 log(2, L"O codificador não aceitou a resolução nativa (" + err + L"); transmitindo em até " +
                        std::to_wstring(kMaxStreamW) + L"x" + std::to_wstring(kMaxStreamH) + L".");
                 nativeFailed = true;
                 streamSize(srcW, srcH, w, h);
-                ok = enc.init(w, h, fps_, bitrateKbps, err, encGpu);
+                encLane.run([&] { ok = enc.init(w, h, fps_, bitrateKbps, err, encGpu); });
             }
             if (!ok) {
                 log(2, L"H.264 indisponível neste computador (" + err + L"); usando o modo compatível (LZ4).");
@@ -794,52 +801,239 @@ private:
             return true;
         };
 
-        // Returns false only when the connection failed.
-        auto sendH264 = [&](const uint8_t* src, int srcW, int srcH, int tgt, bool key) -> bool {
+        // The encoder lives on its own thread, so the next picture is captured and compared while this one is encoded.
+        // enc, au, ctlBytes, h264FrameId and lastH264Key are the lane's until syncVideo().
+        std::vector<uint8_t> nv12;
+        auto encodeAndSend = [&](int w, int h, int tgt, bool key, const std::vector<uint8_t>& keepBits) {
+            bool isKey = false;
+            const uint64_t pE0 = profile ? net::nowUs() : 0;
+            const bool encodedOk = enc.encodeNv12(nv12, key, au, isKey);
+            if (profile) profEnc += net::nowUs() - pE0;
+            if (!encodedOk) {
+                log(2, L"Falha no codificador H.264; reiniciando o codificador.");
+                enc.shutdown();
+                forceFull_ = true;
+                return;
+            }
+            if (au.empty()) return;
+            const bool keep = !isKey && !keepBits.empty();
+            net::ByteWriter fw;
+            fw.reserve(au.size() + 32 + keepBits.size());
+            uint32_t id = h264FrameId++;
+            fw.u32(id);
+            fw.u32(uint32_t(w)); fw.u32(uint32_t(h));
+            fw.u32(uint32_t(enc.codedWidth())); fw.u32(uint32_t(enc.codedHeight()));
+            fw.u16(uint16_t(tgt));
+            fw.u8(uint8_t((isKey ? proto::H264_KEY : 0) | (keep ? proto::H264_KEEP : 0)));
+            fw.u8(0);
+            if (keep) fw.bytes(keepBits.data(), keepBits.size());
+            fw.bytes(au.data(), au.size());
+            {
+                std::lock_guard<std::mutex> lk(ackMx_);
+                unacked_.push_back(SentFrame{ id, net::nowUs() });
+            }
+            const uint64_t pN0 = profile ? net::nowUs() : 0;
+            const bool sentOk = channel_.sendMsg(proto::MSG_VIDEO_H264, fw.vec());
+            if (profile) profNet += net::nowUs() - pN0;
+            if (!sentOk) {
+                log(3, L"Falha ao enviar quadro de vídeo ao cliente; encerrando sessão.");
+                alive_ = false;
+                ::shutdown(sock_, SD_BOTH);
+                return;
+            }
+            ctlBytes += fw.size();
+            if (profile) { profBytes += fw.size(); ++profTiles; }
+            lastH264Key = isKey;
+        };
+        // Declared after everything encodeAndSend uses, so however the loop ends the last job finishes before that goes away.
+        struct LaneGuard {
+            Lane& lane;
+            h264::Encoder& enc;
+            ~LaneGuard() { lane.run([this] { enc.shutdown(); }); } // COM was entered on that thread
+        } laneGuard{ encLane, enc };
+
+        // Returns false only when the connection failed; the encoding itself goes on in the background.
+        auto sendH264 = [&](const uint8_t* src, int srcW, int srcH, int tgt, bool key, const std::vector<uint8_t>* keep = nullptr) -> bool {
+            encLane.wait();
+            if (!alive_) return false;
             int w = 0, h = 0;
             streamSize(srcW, srcH, w, h);
             if (!enc.ready() || enc.width() != w || enc.height() != h || encGpu != server_->gpuEncode_.load()) {
-                if (!setupEncoder(srcW, srcH)) return true;
-                w = enc.width(); h = enc.height();
+                if (!setupEncoder(srcW, srcH)) return true; // switched to the compatible mode
+                streamSize(srcW, srcH, w, h);
                 key = true;
             }
             if (w != srcW || h != srcH) {
                 scaledFrame.resize(size_t(w) * h * 4);
                 streamScaler.resize(src, srcW, srcH, scaledFrame.data(), w, h);
                 src = scaledFrame.data();
+                keep = nullptr;
             }
-            bool isKey = false;
-            if (!enc.encode(src, w * 4, key, au, isKey)) {
-                log(2, L"Falha no codificador H.264; reiniciando o codificador.");
-                enc.shutdown();
-                forceFull_ = true;
-                return true;
-            }
-            if (au.empty()) return true;
+            enc.convert(src, w * 4, nv12);
+            lastEncodeUs = net::nowUs();
+            encLane.post([&encodeAndSend, w, h, tgt, key, bits = keep && !key ? *keep : std::vector<uint8_t>()] {
+                encodeAndSend(w, h, tgt, key, bits);
+            });
+            return true;
+        };
+
+        // ---------------- Exact picture (CAD, text) ----------------
+        // H.264 halves the color resolution, which smears thin colored lines. So tiles that changed little or stopped
+        // changing are sent lossless, and video covers only what is really moving.
+        constexpr uint64_t kSettleUs = 120000;         // a tile this long without changes is worth sending exactly
+        constexpr size_t kMaxExactBytes = 192 * 1024;  // per message, so input and video never wait long behind it
+        struct TileState { uint64_t hash = 0, changedUs = 0; bool exact = false; };
+        std::vector<TileState> tiles;
+        std::vector<uint64_t> freshHash;
+        std::vector<int> changed, batch;
+        std::vector<EncodedTile> exactTiles;
+        std::vector<uint8_t> keepMask;
+        int exW = 0, exH = 0;
+        size_t inexact = 0;
+        size_t gaveUpAt = 0;      // tiles in the last change that was too large to send exactly
+        int gaveUpFrames = 0;
+        const uint8_t* exPic = nullptr; // picture described by tiles
+        const bool clientExact = clientH264 && (clientCaps_ & proto::CAP_EXACT) != 0;
+
+        auto encodeBatch = [&](const std::vector<int>& list, int cols) {
+            exactTiles.resize(list.size());
+            const int T = std::clamp(int(list.size() / 6), 1, maxEncodeThreads);
+            const size_t chunk = (list.size() + size_t(T) - 1) / size_t(T);
+            tileCols = cols; // encodeTile's grid
+            curH = exH;
+            WorkPool::instance().run(T, [&](int t) {
+                std::vector<uint8_t> raw, comp(lz4MaxCompressedSize(TS * TS * 4) + 64);
+                for (size_t i = size_t(t) * chunk; i < std::min(list.size(), size_t(t + 1) * chunk); ++i)
+                    encodeTile(list[i], exPic, exW, raw, comp, exactTiles[i]);
+            });
+        };
+
+        // Sends exactTiles[0 .. count) = list[0 .. count) when the link has room. Returns false when the connection failed.
+        auto sendExact = [&](const std::vector<int>& list, size_t count, int tgt, bool& sent) -> bool {
+            sent = false;
             net::ByteWriter fw;
-            fw.reserve(au.size() + 32);
-            uint32_t id = h264FrameId++;
-            fw.u32(id);
-            fw.u32(uint32_t(w)); fw.u32(uint32_t(h));
-            fw.u32(uint32_t(enc.codedWidth())); fw.u32(uint32_t(enc.codedHeight()));
-            fw.u16(uint16_t(tgt));
-            fw.u8(isKey ? proto::H264_KEY : 0);
-            fw.u8(0);
-            fw.bytes(au.data(), au.size());
+            size_t bytes = 16;
+            for (size_t i = 0; i < count; ++i) bytes += 14 + exactTiles[i].data.size();
+            if (!exactWindow_.tryAcquire(bytes)) return true;
+            fw.reserve(bytes);
+            const uint32_t id = h264FrameId++;
+            fw.u32(id); fw.u32(uint32_t(exW)); fw.u32(uint32_t(exH)); fw.u16(uint16_t(tgt)); fw.u16(uint16_t(count));
+            for (size_t i = 0; i < count; ++i) {
+                const EncodedTile& t = exactTiles[i];
+                fw.u16(t.x); fw.u16(t.y); fw.u16(t.w); fw.u16(t.h);
+                fw.u8(t.codec); fw.u8(0); fw.u32(uint32_t(t.data.size()));
+                fw.bytes(t.data.data(), t.data.size());
+            }
             {
                 std::lock_guard<std::mutex> lk(ackMx_);
-                unacked_.push_back(SentFrame{ id, net::nowUs() });
+                unacked_.push_back(SentFrame{ id, net::nowUs(), true });
             }
-            if (!channel_.sendMsg(proto::MSG_VIDEO_H264, fw.vec())) {
-                log(3, L"Falha ao enviar quadro de vídeo ao cliente; encerrando sessão.");
+            if (!channel_.sendMsg(proto::MSG_EXACT_TILES, fw.vec())) {
+                log(3, L"Falha ao enviar imagem ao cliente; encerrando sessão.");
                 alive_ = false;
                 ::shutdown(sock_, SD_BOTH);
                 return false;
             }
-            ctlBytes += fw.size();
+            for (size_t i = 0; i < count; ++i) {
+                TileState& s = tiles[size_t(list[i])];
+                if (!s.exact) { s.exact = true; --inexact; }
+            }
             if (profile) { profBytes += fw.size(); ++profTiles; }
-            lastEncodeUs = net::nowUs();
+            sent = true;
             return true;
+        };
+
+        // Waits for the video frame in flight: exact tiles and video must go out in order. False when the connection failed.
+        auto syncVideo = [&]() -> bool {
+            encLane.wait();
+            if (lastH264Key) { // a key frame replaced the whole picture on the other side
+                lastH264Key = false;
+                for (TileState& t : tiles) t.exact = false;
+                inexact = tiles.size();
+            }
+            return alive_.load();
+        };
+
+        // Sharpens tiles that stopped changing, a bit per frame.
+        auto settle = [&](int tgt) -> bool {
+            if (!syncVideo()) return false;
+            if (inexact == 0 || !exPic) return true;
+            // Restarting the capture (UAC, mode change) replaces or clears its buffer before a new image arrives.
+            if (exPic != scaledFrame.data() && exPic != cap.data()) { exPic = nullptr; return true; }
+            const size_t room = std::min(exactWindow_.room(), kMaxExactBytes);
+            if (room < 16 * 1024) return true;
+            const uint64_t now = net::nowUs();
+            batch.clear();
+            const int cols = (exW + TS - 1) / TS;
+            for (size_t i = 0; i < tiles.size() && batch.size() < 256; ++i) {
+                if (tiles[i].exact || now - tiles[i].changedUs < kSettleUs) continue;
+                const int x = int(i) % cols * TS, y = int(i) / cols * TS;
+                if (hashTile(exPic + (size_t(y) * exW + x) * 4, exW * 4, std::min(TS, exW - x), std::min(TS, exH - y)) == tiles[i].hash)
+                    batch.push_back(int(i));
+            }
+            if (batch.empty()) return true;
+            encodeBatch(batch, cols);
+            size_t n = 0, bytes = 16;
+            while (n < batch.size() && (n == 0 || bytes + 14 + exactTiles[n].data.size() <= room)) bytes += 14 + exactTiles[n++].data.size();
+            bool sent = false;
+            return sendExact(batch, n, tgt, sent);
+        };
+
+        // One changed screen image in exact mode. Returns false only when the connection failed.
+        auto sendSharp = [&](const uint8_t* src, int srcW, int srcH, int tgt, bool key) -> bool {
+            int w = 0, h = 0;
+            streamSize(srcW, srcH, w, h);
+            if (w != srcW || h != srcH) {
+                scaledFrame.resize(size_t(w) * h * 4);
+                streamScaler.resize(src, srcW, srcH, scaledFrame.data(), w, h);
+                src = scaledFrame.data();
+            }
+            const int cols = (w + TS - 1) / TS, rows = (h + TS - 1) / TS;
+            const size_t total = size_t(cols) * rows;
+            const bool restart = key || w != exW || h != exH || tiles.size() != total;
+            exPic = src;
+            exW = w; exH = h;
+            freshHash.resize(total);
+            WorkPool::instance().run(std::min(maxEncodeThreads, rows), [&](int part) {
+                for (int ty = part; ty < rows; ty += std::min(maxEncodeThreads, rows))
+                    for (int tx = 0; tx < cols; ++tx)
+                        freshHash[size_t(ty) * cols + tx] = hashTile(src + (size_t(ty) * TS * w + size_t(tx) * TS) * 4, w * 4,
+                                                                     std::min(TS, w - tx * TS), std::min(TS, h - ty * TS));
+            });
+            if (!syncVideo()) return false;
+            const uint64_t now = net::nowUs();
+            if (restart) tiles.assign(total, TileState{});
+            changed.clear();
+            for (size_t i = 0; i < total; ++i) {
+                if (!restart && tiles[i].hash == freshHash[i]) continue;
+                tiles[i].hash = freshHash[i];
+                tiles[i].changedUs = now;
+                tiles[i].exact = false;
+                changed.push_back(int(i));
+            }
+            inexact = size_t(std::count_if(tiles.begin(), tiles.end(), [](const TileState& t) { return !t.exact; }));
+            if (!restart && changed.empty()) return settle(tgt);
+
+            // Small change: lossless right away. After giving up on a large one, wait before compressing for nothing again.
+            if (gaveUpFrames > 0) --gaveUpFrames;
+            if (!restart && changed.size() <= total * 2 / 5 && (gaveUpFrames == 0 || changed.size() < gaveUpAt / 2)) {
+                encodeBatch(changed, cols);
+                size_t bytes = 16;
+                for (const EncodedTile& t : exactTiles) bytes += 14 + t.data.size();
+                bool sent = false;
+                if (bytes <= kMaxExactBytes && !sendExact(changed, changed.size(), tgt, sent)) return false;
+                if (sent) return settle(tgt);
+                gaveUpAt = changed.size();
+                gaveUpFrames = 5;
+            }
+            if (!settle(tgt)) return false; // before the video: tiles it sends must be in the bitmap
+            const std::vector<uint8_t>* keep = nullptr;
+            if (!restart && inexact < total) {
+                keepMask.assign((total + 7) / 8, 0);
+                for (size_t i = 0; i < total; ++i) if (tiles[i].exact) keepMask[i / 8] |= uint8_t(1u << (i % 8));
+                keep = &keepMask;
+            }
+            return sendH264(src, w, h, tgt, restart, keep);
         };
 
         // True while the network has not drained the frames already sent: skip capturing instead of queueing.
@@ -847,7 +1041,7 @@ private:
             std::lock_guard<std::mutex> lk(ackMx_);
             if (unacked_.empty()) return false;
             uint64_t age = now - unacked_.front().sentUs;
-            if (age > 5000000) { unacked_.clear(); return false; } // never stall forever
+            if (age > 5000000) { unacked_.clear(); exactWindow_.forget(); return false; } // never stall forever
             uint64_t base = baseDelayUs == UINT64_MAX ? 100000 : baseDelayUs;
             uint64_t limit = std::max<uint64_t>(150000, base * 2 + 60000);
             return unacked_.size() >= size_t(std::max(2, fps_ / 3)) || age > limit;
@@ -923,7 +1117,8 @@ private:
                 gen = targetsGen_;
             }
             bool switchTarget = (target != appliedTarget || gen != appliedGen);
-            if (seenGpu != server_->gpuEncode_.load() || seenNative != server_->nativeRes_.load()) {
+            if (seenGpu != server_->gpuEncode_.load() || seenNative != server_->nativeRes_.load() || seenSharp != server_->sharp_.load()) {
+                seenSharp = server_->sharp_.load();
                 seenGpu = server_->gpuEncode_.load();
                 seenNative = server_->nativeRes_.load();
                 forceFull_ = true; // apply now, even on a static screen
@@ -934,7 +1129,10 @@ private:
                 wantNow = false;
                 gated = true;
             }
-            if (h264Active && enc.ready() && nowUs - ctlWindowStartUs >= 500000) adjustBitrate(nowUs);
+            if (h264Active && nowUs - ctlWindowStartUs >= 500000) {
+                encLane.wait(); // twice a second
+                if (enc.ready()) adjustBitrate(nowUs);
+            }
 
             if (switchTarget) {
                 std::wstring err;
@@ -952,6 +1150,7 @@ private:
                 appliedGen = gen;
                 forceFull_ = true;
                 haveEncoded = false;
+                exPic = nullptr;
                 h264Active = clientH264 && !h264Failed;
                 if (h264Active) setupEncoder(w, h);
                 if (cap.backendInfo() != lastBackend) {
@@ -973,7 +1172,9 @@ private:
                     if (h264Active && haveEncoded) {
                         // Keyframe requests and quality refinement still need the last image.
                         bool key = forceFull_.exchange(false);
-                        if (key || (refinesLeft > 0 && net::nowUs() - lastEncodeUs >= 120000)) {
+                        if (clientExact && seenSharp) {
+                            if (key ? !sendSharp(cap.data(), cap.width(), cap.height(), target, true) : !settle(target)) break;
+                        } else if (key || (refinesLeft > 0 && net::nowUs() - lastEncodeUs >= 120000)) {
                             if (!sendH264(cap.data(), cap.width(), cap.height(), target, key)) break;
                             if (!key) --refinesLeft;
                         }
@@ -991,10 +1192,24 @@ private:
                     const uint8_t* cur = cap.data();
                     bool key = forceFull_.exchange(false) || switchTarget;
                     uint64_t pH0 = profile ? net::nowUs() : 0;
-                    uint64_t hsh = hashTile(cur, w * 4, w, h);
+                    // Exact mode compares tile by tile anyway; hash the whole image only to avoid scaling a still one.
+                    int streamW = 0, streamH = 0;
+                    streamSize(w, h, streamW, streamH);
+                    const bool byTile = clientExact && seenSharp && streamW == w && streamH == h;
+                    uint64_t hsh = byTile ? 0 : hashTile(cur, w * 4, w, h);
                     uint64_t pS0 = profile ? net::nowUs() : 0;
                     if (profile) profHash += pS0 - pH0;
-                    if (key || !haveEncoded || hsh != lastFrameHash) {
+                    if (clientExact && seenSharp) {
+                        if (byTile || key || !haveEncoded || hsh != lastFrameHash) {
+                            if (!sendSharp(cur, w, h, target, key || !haveEncoded)) break;
+                            lastFrameHash = hsh;
+                            haveEncoded = true;
+                        } else {
+                            // The capture buffer may have moved, but it holds the same image as last time.
+                            if (exPic && exW == w && exH == h) exPic = cur;
+                            if (!settle(target)) break;
+                        }
+                    } else if (key || !haveEncoded || hsh != lastFrameHash) {
                         if (!sendH264(cur, w, h, target, key)) break;
                         lastFrameHash = hsh;
                         haveEncoded = true;
@@ -1010,12 +1225,13 @@ private:
                         if (nowU - profStart >= 2000000) {
                             double secs = double(nowU - profStart) / 1e6;
                             wchar_t buf[320];
-                            swprintf(buf, 320, L"[perfil] H.264 %.1f fps | captura %.1f ms | hash %.1f ms | codificar+enviar %.1f ms | quadros enviados %.0f | %.2f MB/s | %d kbps",
+                            swprintf(buf, 320, L"[perfil] H.264 %.1f fps | captura %.1f ms | hash %.1f ms | codificar+enviar %.1f ms (H.264 %.1f, rede %.1f) | quadros enviados %.0f | %.2f MB/s | %d kbps",
                                      double(profFrames) / secs, double(profGrab) / double(profFrames) / 1000.0,
                                      double(profHash) / double(profFrames) / 1000.0, double(profSend) / double(profFrames) / 1000.0,
-                                     double(profTiles), double(profBytes) / secs / 1e6, bitrateKbps);
+                                     double(profEnc.load()) / double(profFrames) / 1000.0, double(profNet.load()) / double(profFrames) / 1000.0,
+                                     double(profTiles.load()), double(profBytes.load()) / secs / 1e6, bitrateKbps);
                             appendLogFile(buf);
-                            profStart = nowU; profGrab = profHash = profSend = profTiles = profBytes = profFrames = 0;
+                            profStart = nowU; profGrab = profHash = profSend = profTiles = profBytes = profFrames = profEnc = profNet = 0;
                         }
                     }
                     uint64_t doneUs = net::nowUs();
@@ -1122,7 +1338,7 @@ private:
                             swprintf(buf, 320, L"[perfil] %.1f fps | captura %.1f ms | diff %.1f ms | codificar+enviar %.1f ms | regioes/quadro %.0f | %.2f MB/s",
                                      double(profFrames) / secs, double(profGrab) / double(profFrames) / ms,
                                      double(profHash) / double(profFrames) / ms, double(profSend) / double(profFrames) / ms,
-                                     double(profTiles) / double(profFrames), double(profBytes) / secs / 1e6);
+                                     double(profTiles.load()) / double(profFrames), double(profBytes.load()) / secs / 1e6);
                             appendLogFile(buf);
                             profStart = nowU; profGrab = profHash = profSend = profTiles = profBytes = profFrames = 0;
                         }
@@ -1188,7 +1404,7 @@ private:
     uint64_t startMs_;
 
     // H.264 congestion control: frames sent and not yet acknowledged by the client.
-    struct SentFrame { uint32_t id; uint64_t sentUs; };
+    struct SentFrame { uint32_t id; uint64_t sentUs; bool exact = false; };
     std::mutex ackMx_;
     std::deque<SentFrame> unacked_;
     uint64_t ackDelaySumUs_ = 0;
@@ -1197,6 +1413,7 @@ private:
     std::thread fileThread_;
     FileLane fileLane_;
     FileWindow window_;
+    FileWindow exactWindow_; // lossless tiles in flight
     std::condition_variable outCv_;
     mutable std::mutex reasonMx_;
     std::wstring stopReason_;
@@ -1272,6 +1489,7 @@ bool Server::start(const ServerOptions& opt, HWND notify, std::wstring& err) {
     clipboard_ = opt_.clipboard;
     gpuEncode_ = opt_.gpuEncode;
     nativeRes_ = opt_.nativeResolution;
+    sharp_ = opt_.sharp;
     { std::lock_guard<std::mutex> lk(passwordMx_); password_ = opt_.password; }
     {
         std::lock_guard<std::mutex> lk(targetsMx_);

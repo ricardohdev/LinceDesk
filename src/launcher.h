@@ -32,7 +32,7 @@ private:
         H_HOST_START, H_HOST_DISCONNECT, H_HOST_SEND_FILE,
         H_HOST_COPY_PASS, H_HOST_REGEN_PASS, H_HOST_IP,
         H_HOST_TOGGLE_APPROVAL, H_HOST_TOGGLE_BLOCK, H_HOST_TOGGLE_CLIPBOARD, H_HOST_MONITOR, H_HOST_FPS, H_HOST_FIREWALL, H_HOST_ADMIN, H_HOST_RDP,
-        H_CLIENT_CONNECT, H_CLIENT_REMEMBER, H_CLIENT_SHOWPASS,
+        H_CLIENT_CONNECT, H_CLIENT_RECENT, H_CLIENT_REMEMBER, H_CLIENT_SHOWPASS,
         H_COUNT
     };
     enum EditId {
@@ -95,6 +95,7 @@ private:
     void toggleKeepAwake();
     void toggleGpuEncode();
     void toggleNativeResolution();
+    void toggleSharp();
     void freeFirewall();
     // Windows service: while it runs, its agent is the server and this window only edits the settings.
     bool serviceOn() const { return service_ == service::State::Running; }
@@ -103,6 +104,7 @@ private:
     void toggleService();
     void elevate();
     void doConnect();
+    void connectRecent();
     void finishConnect(ConnectResult* res);
     void handleEditChange(int id);
     void handleEditEnter(int id);
@@ -154,6 +156,7 @@ private:
     std::wstring clientError_;
     std::wstring connectHostText_;
     uint16_t connectPort_ = 0;
+    std::string connectPassword_; // of the attempt in progress
     bool showClientPassword_ = false;
     std::unique_ptr<ViewerWindow> viewer_;
 
