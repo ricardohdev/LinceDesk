@@ -8,6 +8,7 @@
 #include "h264.h"
 #include "scaler.h"
 #include "filelane.h"
+#include "wifi.h"
 #include "workpool.h"
 #include "desktop.h"
 #include <algorithm>
@@ -116,11 +117,16 @@ public:
     void run() {
         net::setTimeouts(sock_, kSessionRecvTimeoutMs, kSessionSendTimeoutMs);
         net::enableKeepAlive(sock_, 10000, 2000);
+        wifi_.begin(sock_);
         rxLoop();
         {
             std::lock_guard<std::mutex> lk(reasonMx_);
-            if (stopReason_.empty()) stopReason_ = L"Conexão perdida com o cliente.";
+            if (stopReason_.empty()) {
+                stopReason_ = L"Conexão perdida com o cliente.";
+                if (const std::wstring why = channel_.failure(); !why.empty()) appendLogFile(L"Fim da conexão — " + why + L".");
+            }
         }
+        wifi_.end();
         alive_ = false;
         ::shutdown(sock_, SD_BOTH);
         outCv_.notify_all();
@@ -743,7 +749,9 @@ private:
         std::vector<uint8_t> au;
         bool lastH264Key = false;
         uint64_t ctlWindowStartUs = net::nowUs(), ctlBytes = 0, lastDecreaseUs = 0;
-        uint64_t baseDelayUs = UINT64_MAX, baseResetUs = net::nowUs();
+        // Lowest delay of the current and the previous 10 s, so a standing queue is not mistaken for the normal delay.
+        uint64_t baseDelayUs = UINT64_MAX, baseNowUs = UINT64_MAX, basePrevUs = UINT64_MAX, baseResetUs = net::nowUs();
+        int slowWindows = 0; // half seconds in a row with a queue
 
         // Only the stream is downscaled: capture, input mapping (normalized coordinates) and the remote desktop stay native.
         int kMaxStreamW = 1920, kMaxStreamH = 1080;
@@ -893,17 +901,23 @@ private:
         // changing are sent lossless, and video covers only what is really moving.
         constexpr uint64_t kSettleUs = 120000;         // a tile this long without changes is worth sending exactly
         constexpr size_t kMaxExactBytes = 192 * 1024;  // per message, so input and video never wait long behind it
-        struct TileState { uint64_t hash = 0, changedUs = 0; bool exact = false; };
+        struct TileState {
+            uint64_t hash = 0, changedUs = 0;
+            bool exact = false;
+            bool known = false; // the client shows what sentPic holds for this tile
+        };
         std::vector<TileState> tiles;
         std::vector<uint64_t> freshHash;
         std::vector<int> changed, batch;
         std::vector<EncodedTile> exactTiles;
         std::vector<uint8_t> keepMask;
+        std::vector<uint8_t> sentPic; // pixels last sent losslessly; changes to them travel as a difference (thin moving lines cost little)
         int exW = 0, exH = 0;
         size_t inexact = 0;
         size_t gaveUpAt = 0;      // tiles in the last change that was too large to send exactly
         int gaveUpFrames = 0;
         const uint8_t* exPic = nullptr; // picture described by tiles
+        const bool clientXor = (clientCaps_ & proto::CAP_TILE_XOR) != 0;
         const bool clientExact = clientH264 && (clientCaps_ & proto::CAP_EXACT) != 0;
 
         auto encodeBatch = [&](const std::vector<int>& list, int cols) {
@@ -914,8 +928,36 @@ private:
             curH = exH;
             WorkPool::instance().run(T, [&](int t) {
                 std::vector<uint8_t> raw, comp(lz4MaxCompressedSize(TS * TS * 4) + 64);
-                for (size_t i = size_t(t) * chunk; i < std::min(list.size(), size_t(t + 1) * chunk); ++i)
-                    encodeTile(list[i], exPic, exW, raw, comp, exactTiles[i]);
+                for (size_t i = size_t(t) * chunk; i < std::min(list.size(), size_t(t + 1) * chunk); ++i) {
+                    EncodedTile& out = exactTiles[i];
+                    size_t diffSize = 0;
+                    if (clientXor && tiles[size_t(list[i])].known) {
+                        const int x = list[i] % cols * TS, y = list[i] / cols * TS;
+                        const int w = std::min(TS, exW - x), h = std::min(TS, exH - y);
+                        const size_t row = size_t(w) * 4;
+                        raw.resize(row * h);
+                        for (int r = 0; r < h; ++r) {
+                            const size_t at = (size_t(y + r) * exW + x) * 4;
+                            memcpy(raw.data() + r * row, exPic + at, row);
+                            xorBytes(raw.data() + r * row, sentPic.data() + at, row);
+                        }
+                        diffSize = lz4Compress(raw.data(), raw.size(), comp.data(), comp.size());
+                        if (diffSize >= raw.size()) diffSize = 0;
+                        if (diffSize > 0) {
+                            out.x = uint16_t(x); out.y = uint16_t(y); out.w = uint16_t(w); out.h = uint16_t(h);
+                            out.codec = proto::TILE_XOR_LZ4;
+                            out.data.assign(comp.data(), comp.data() + diffSize);
+                            if (diffSize <= 1024) continue;
+                        }
+                    }
+                    if (diffSize == 0) {
+                        encodeTile(list[i], exPic, exW, raw, comp, out);
+                    } else { // content replaced rather than touched: the tile itself may be smaller
+                        EncodedTile whole;
+                        encodeTile(list[i], exPic, exW, raw, comp, whole);
+                        if (whole.data.size() < diffSize) out = std::move(whole);
+                    }
+                }
             });
         };
 
@@ -948,6 +990,13 @@ private:
             for (size_t i = 0; i < count; ++i) {
                 TileState& s = tiles[size_t(list[i])];
                 if (!s.exact) { s.exact = true; --inexact; }
+                if (!clientXor) continue;
+                const EncodedTile& t = exactTiles[i];
+                for (int r = 0; r < t.h; ++r) {
+                    const size_t at = (size_t(t.y + r) * exW + t.x) * 4;
+                    memcpy(sentPic.data() + at, exPic + at, size_t(t.w) * 4);
+                }
+                s.known = true;
             }
             if (profile) { profBytes += fw.size(); ++profTiles; }
             sent = true;
@@ -959,7 +1008,7 @@ private:
             encLane.wait();
             if (lastH264Key) { // a key frame replaced the whole picture on the other side
                 lastH264Key = false;
-                for (TileState& t : tiles) t.exact = false;
+                for (TileState& t : tiles) t.exact = t.known = false;
                 inexact = tiles.size();
             }
             return alive_.load();
@@ -1013,7 +1062,10 @@ private:
             });
             if (!syncVideo()) return false;
             const uint64_t now = net::nowUs();
-            if (restart) tiles.assign(total, TileState{});
+            if (restart) {
+                tiles.assign(total, TileState{});
+                sentPic.resize(size_t(w) * h * 4);
+            }
             changed.clear();
             for (size_t i = 0; i < total; ++i) {
                 if (!restart && tiles[i].hash == freshHash[i]) continue;
@@ -1044,6 +1096,7 @@ private:
                 for (size_t i = 0; i < total; ++i) if (tiles[i].exact) keepMask[i / 8] |= uint8_t(1u << (i % 8));
                 keep = &keepMask;
             }
+            for (TileState& t : tiles) if (!t.exact) t.known = false; // the video paints over these
             return sendH264(src, w, h, tgt, restart, keep);
         };
 
@@ -1054,7 +1107,7 @@ private:
             uint64_t age = now - unacked_.front().sentUs;
             if (age > 5000000) { unacked_.clear(); exactWindow_.forget(); return false; } // never stall forever
             uint64_t base = baseDelayUs == UINT64_MAX ? 100000 : baseDelayUs;
-            uint64_t limit = std::max<uint64_t>(150000, base * 2 + 60000);
+            uint64_t limit = std::max<uint64_t>(100000, base * 2 + 60000);
             return unacked_.size() >= size_t(std::max(2, fps_.load() / 3)) || age > limit;
         };
 
@@ -1072,16 +1125,22 @@ private:
             double sentKbps = secs > 0 ? double(ctlBytes) * 8.0 / 1000.0 / secs : 0.0;
             uint64_t avg = cnt ? sumUs / cnt : oldestAge;
             if (cnt) {
-                if (avg < baseDelayUs) baseDelayUs = avg;
-                if (now - baseResetUs > 10000000) { baseDelayUs = avg; baseResetUs = now; } // let the baseline follow route changes
+                if (now - baseResetUs > 10000000) { basePrevUs = baseNowUs; baseNowUs = avg; baseResetUs = now; } // follow route changes
+                baseNowUs = std::min(baseNowUs, avg);
+                baseDelayUs = std::min(baseNowUs, basePrevUs);
             }
             uint64_t base = baseDelayUs == UINT64_MAX ? avg : baseDelayUs;
             uint64_t queueUs = avg > base ? avg - base : 0;
+            slowWindows = queueUs > 60000 ? slowWindows + 1 : 0;
             int next = bitrateKbps;
             if (queueUs > 150000 || oldestAge > 400000 || avg > 300000) {
                 next = int(bitrateKbps * 0.7);
                 lastDecreaseUs = now;
-            } else if (queueUs < 50000 && oldestAge < 200000 && sentKbps > bitrateKbps * 0.5 && now - lastDecreaseUs > 2000000) {
+            } else if (slowWindows >= 2) {
+                // A moderate queue that stays is lag the user feels on every click. Wi-Fi jitter alone must not ruin the picture.
+                next = std::max(int(bitrateKbps * 0.85), std::min(bitrateKbps, maxKbps / 8));
+                lastDecreaseUs = now;
+            } else if (queueUs < 30000 && oldestAge < 200000 && sentKbps > bitrateKbps * 0.5 && now - lastDecreaseUs > 2000000) {
                 next = int(bitrateKbps * 1.25) + 100; // ramp up fast when the link drains everything (video, scrolling)
             }
             next = std::clamp(next, minKbps, maxKbps);
@@ -1428,6 +1487,7 @@ private:
     uint32_t ackCount_ = 0;
     std::thread captureThread_;
     std::thread fileThread_;
+    WifiStreaming wifi_;
     FileLane fileLane_;
     FileWindow window_;
     FileWindow exactWindow_; // lossless tiles in flight

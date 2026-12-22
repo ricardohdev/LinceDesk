@@ -22,7 +22,7 @@ BEGIN
             VALUE "InternalName", "LinceDesk"
             VALUE "OriginalFilename", "LinceDesk.exe"
             VALUE "ProductName", "LinceDesk"
-            VALUE "ProductVersion", "1.0.0-beta10"
+            VALUE "ProductVersion", "1.0.0-beta11"
         END
     END
     BLOCK "VarFileInfo"

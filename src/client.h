@@ -2,6 +2,7 @@
 #include "net.h"
 #include "events.h"
 #include "filelane.h"
+#include "wifi.h"
 #include <atomic>
 #include <mutex>
 #include <condition_variable>
@@ -72,6 +73,7 @@ public:
 
     // After onClosed: true when the link dropped, false when the other side ended the session on purpose.
     bool connectionLost() const { return !peerClosed_.load(); }
+    std::wstring lossDetail() const { return channel_.failure(); } // technical cause, for the log
     // After a failed connectTo: true when trying again may work (network, busy), false for wrong password, refusal...
     bool canRetry() const { return !fatal_; }
     // After a failed connectTo: another session holds the host. With canRetry() it may be a lost one of this same computer.
@@ -158,6 +160,7 @@ private:
     int fw_ = 0, fh_ = 0;
     int presentTarget_ = 0;
     std::vector<uint8_t> tileBuf_;
+    WifiStreaming wifi_;
     std::unique_ptr<h264::Decoder> decoder_; // rx thread only
     bool decoderNeedsKey_ = true;
     bool keyRequested_ = false;

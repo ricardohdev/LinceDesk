@@ -105,6 +105,8 @@ O LinceDesk não transfere nenhuma informação para outros sistemas de rede, a 
 - O log fica em `%APPDATA%\LinceDesk\lince.log` e registra qual backend de captura está em uso (`DXGI Desktop Duplication` ou `GDI BitBlt` com o motivo).
 - **Notebooks com duas GPUs**: se a captura cair para GDI com erro de duplicação não suportada, experimente forçar o `LinceDesk.exe` para a **GPU integrada** em *Configurações → Sistema → Tela → Elementos gráficos* (ou no painel da GPU). O LinceDesk não precisa da GPU dedicada: ele só usa a GPU para capturar a saída de vídeo e copia o quadro para a memória.
 - Para medir o pipeline, execute com a variável de ambiente `LINCEDESK_PROFILE=1`; o log passa a registrar `[perfil]` (host: captura, diff, codificação+envio, fps) e `[cliente]` (fps recebidos/renderizados, tempo de pintura e de escalonamento).
+- Quando a conexão cai, o log registra a causa informada pelo Windows e há quanto tempo a última mensagem chegou, nos dois computadores.
+- No Wi-Fi, o LinceDesk pede ao adaptador o modo de transmissão durante a sessão, que evita as pausas causadas pela busca por outras redes. O log informa se o adaptador aceitou.
 - Em redes Wi-Fi lentas, movimentos de tela inteira (pan/zoom) podem saturar o link; para uso intenso, prefira cabo Gigabit.
 
 ## Segurança

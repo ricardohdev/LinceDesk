@@ -62,6 +62,7 @@ enum ClientCaps : uint32_t {
     CAP_CURSOR = 2, // understands MSG_CURSOR
     CAP_FILE_ACK = 4, // acknowledges MSG_FILE_CHUNK
     CAP_EXACT = 8, // understands MSG_EXACT_TILES and H264_KEEP
+    CAP_TILE_XOR = 16, // understands TILE_XOR_LZ4 in MSG_EXACT_TILES
 };
 
 enum CursorKind : uint8_t {
@@ -101,6 +102,7 @@ enum KeyFlags : uint32_t {
 enum TileCodec : uint8_t {
     TILE_RAW = 0,
     TILE_LZ4 = 1,
+    TILE_XOR_LZ4 = 2, // LZ4 of the tile XOR the exact pixels the client already shows there
 };
 
 enum FrameFlags : uint8_t {

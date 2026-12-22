@@ -3,6 +3,7 @@
 #include "../src/net.h"
 #include "../src/server.h"
 #include "../src/client.h"
+#include <algorithm>
 #include <atomic>
 #include <cmath>
 #include <cstdio>
@@ -116,15 +117,18 @@ static void run(double mbps, bool sharp, uint16_t port, bool gpu = false) {
             }
             return -1;
         };
-        auto measure = [&](const wchar_t* mode, const char* name, int ms) {
+        auto measure = [&](const wchar_t* mode, const char* name, int ms, int* typicalMs = nullptr) {
             scene(mode);
             Sleep(700);
             const int f0 = frames;
             const uint64_t b0 = relay.bytes, t0 = net::nowMs();
-            int worst = 0;
-            while (net::nowMs() - t0 < uint64_t(ms)) { worst = std::max(worst, c.latencyMs()); Sleep(50); }
+            std::vector<int> seen;
+            while (net::nowMs() - t0 < uint64_t(ms)) { seen.push_back(c.latencyMs()); Sleep(50); }
+            std::sort(seen.begin(), seen.end());
+            const int worst = seen.empty() ? 0 : seen.back(), typical = seen.empty() ? 0 : seen[seen.size() / 2];
             const double s = double(net::nowMs() - t0) / 1000.0, fps = (frames - f0) / s;
-            printf("      %s: %.1f fps, %.1f Mbps, latencia maxima %d ms\n", name, fps, double(relay.bytes - b0) * 8 / 1e6 / s, worst);
+            printf("      %s: %.1f fps, %.1f Mbps, latencia tipica %d ms, maxima %d ms\n", name, fps, double(relay.bytes - b0) * 8 / 1e6 / s, typical, worst);
+            if (typicalMs) *typicalMs = typical;
             return fps;
         };
 
@@ -140,8 +144,22 @@ static void run(double mbps, bool sharp, uint16_t port, bool gpu = false) {
             const size_t wrong = compare(mean);
             printf("      parada: %.1f%% dos pixels diferentes, erro medio %.2f\n", 100.0 * double(wrong) / (double(W) * H), mean);
         }
+        const uint64_t crossBytes = relay.bytes, crossT0 = net::nowMs();
         measure(L"cross", "cursor em cruz", 2500);
+        if (sharp && mbps == 0) {
+            const double crossMbps = double(relay.bytes - crossBytes) * 8 / 1000 / double(net::nowMs() - crossT0);
+            expect(crossMbps < 12, "a moving crosshair costs little");
+        }
+        if (sharp) {
+            scene(L"still");
+            expect(untilExact(8000) >= 0, "exact again after the crosshair");
+        }
         const double panFps = measure(L"pan", "pan", 3000);
+        if (sharp && mbps > 0) { // the bitrate had time to adapt: input must not wait behind a standing queue
+            int typical = 0; // a queue that stays shows in most samples; a single late ping on a busy machine does not count
+            measure(L"pan", "pan continuado", 6500, &typical);
+            expect(typical < 110, "no standing queue on a slow network");
+        }
         scene(L"still");
         if (sharp) {
             const int again = untilExact(8000);

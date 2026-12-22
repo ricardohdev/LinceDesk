@@ -153,6 +153,10 @@ int main() {
                 bool ok3 = ch.recvMsg(t3, p3) && t3 == 79 && p3.empty();
                 if (ok1 && ok2 && ok3) printf("[OK] encrypted channel (AES-256-GCM) loopback + empty payload\n");
                 else { printf("[FAIL] encrypted channel %d %d %d\n", ok1, ok2, ok3); ++failures; }
+                uint16_t t4 = 0; std::vector<uint8_t> p4;
+                const bool ok4 = ch.failure().empty() && !ch.recvMsg(t4, p4) && !ch.failure().empty();
+                printf(ok4 ? "[OK] cause of a lost connection\n" : "[FAIL] cause of a lost connection\n");
+                if (!ok4) ++failures;
                 net::closeSocket(cc);
             }
             srv.join();

@@ -50,6 +50,8 @@ private:
     void onFrame();
     void onPaint();
     void onMouseMove(int x, int y, WPARAM wParam);
+    void queueMove(); // sends lastNx_, lastNy_ now or a few milliseconds later
+    void flushMove();
     void onButtonDown(int btn, int x, int y);
     void onButtonUp(int btn, int x, int y);
     void onWheel(int delta, bool horizontal, int sx, int sy);
@@ -73,6 +75,7 @@ private:
     void sendFileFlow();
     void disconnectFlow();
     void handleRemoteClosed(const std::wstring& reason);
+    std::wstring lossDetail() const;
     void closeSession();
     void startSession();
     struct ReconnectResult;
@@ -144,6 +147,8 @@ private:
     bool trackingMouse_ = false;
     bool inViewMouse_ = false;
     uint16_t lastNx_ = 32767, lastNy_ = 32767;
+    bool movePending_ = false;
+    uint64_t lastMoveUs_ = 0;
     std::map<uint16_t, KeyInfo> keysDown_;
     std::set<uint16_t> localDownKeys_;
 
