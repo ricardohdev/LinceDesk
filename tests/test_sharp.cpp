@@ -116,7 +116,7 @@ static void run(double mbps, bool sharp, uint16_t port, bool gpu = false) {
             }
             return -1;
         };
-        auto measure = [&](const wchar_t* mode, const char* name, int ms) {
+        auto measure = [&](const wchar_t* mode, const char* name, int ms, int* worstMs = nullptr) {
             scene(mode);
             Sleep(700);
             const int f0 = frames;
@@ -125,6 +125,7 @@ static void run(double mbps, bool sharp, uint16_t port, bool gpu = false) {
             while (net::nowMs() - t0 < uint64_t(ms)) { worst = std::max(worst, c.latencyMs()); Sleep(50); }
             const double s = double(net::nowMs() - t0) / 1000.0, fps = (frames - f0) / s;
             printf("      %s: %.1f fps, %.1f Mbps, latencia maxima %d ms\n", name, fps, double(relay.bytes - b0) * 8 / 1e6 / s, worst);
+            if (worstMs) *worstMs = worst;
             return fps;
         };
 
@@ -151,6 +152,11 @@ static void run(double mbps, bool sharp, uint16_t port, bool gpu = false) {
             expect(untilExact(8000) >= 0, "exact again after the crosshair");
         }
         const double panFps = measure(L"pan", "pan", 3000);
+        if (sharp && mbps > 0) { // the bitrate had time to adapt: input must not wait behind a standing queue
+            int worst = 0;
+            measure(L"pan", "pan continuado", 6500, &worst);
+            expect(worst < 110, "no standing queue on a slow network");
+        }
         scene(L"still");
         if (sharp) {
             const int again = untilExact(8000);
