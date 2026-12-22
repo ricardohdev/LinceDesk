@@ -1,0 +1,39 @@
+name: AB latencia (temporario)
+on:
+  push:
+    branches: ['claude/project-thread-f9qigx']
+permissions:
+  contents: read
+jobs:
+  ab:
+    runs-on: windows-2022
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        machine: [1, 2, 3, 4]
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+
+      - name: Install w64devkit 2.12.1 (hash verified)
+        shell: pwsh
+        run: |
+          $url = 'https://github.com/skeeto/w64devkit/releases/download/v2.12.1/w64devkit-x64-2.12.1.7z.exe'
+          $sfx = Join-Path $env:RUNNER_TEMP 'w64devkit.7z.exe'
+          Invoke-WebRequest -Uri $url -OutFile $sfx
+          $hash = (Get-FileHash $sfx -Algorithm SHA256).Hash.ToLower()
+          if ($hash -ne '4b83a2d99084cd47a63d7845cfcf6cb21423a2b941ef59f7b17d152d82e3333a') { throw "Hash inesperado do w64devkit: $hash" }
+          Start-Process -FilePath $sfx -ArgumentList '-y', "-o$env:RUNNER_TEMP" -Wait -NoNewWindow
+          $dir = Join-Path $env:RUNNER_TEMP 'w64devkit'
+          if (-not (Test-Path (Join-Path $dir 'bin\g++.exe'))) { throw 'g++ nao encontrado apos extrair o w64devkit' }
+          "W64DEVKIT=$dir" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+
+      - name: Compare
+        shell: cmd
+        run: |
+          set "PATH=%W64DEVKIT%\bin;%PATH%"
+          sh tools/ab.sh
