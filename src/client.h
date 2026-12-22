@@ -74,7 +74,8 @@ public:
     bool connectionLost() const { return !peerClosed_.load(); }
     // After a failed connectTo: true when trying again may work (network, busy), false for wrong password, refusal...
     bool canRetry() const { return !fatal_; }
-    bool hostBusy() const { return busy_; } // after a failed connectTo: another session still holds the host
+    // After a failed connectTo: another session holds the host. With canRetry() it may be a lost one of this same computer.
+    bool hostBusy() const { return busy_; }
     const std::string& host() const { return host_; }
     uint16_t port() const { return port_; }
     const std::string& password() const { return password_; }

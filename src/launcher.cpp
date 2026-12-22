@@ -728,7 +728,7 @@ void LauncherWindow::doConnect() {
                 res->session = session;
                 break;
             }
-            if (!session->hostBusy() || connectCancel_ || net::nowMs() >= giveUp) break;
+            if (!session->hostBusy() || !session->canRetry() || connectCancel_ || net::nowMs() >= giveUp) break;
             connectWaiting_ = true;
             for (int waited = 0; waited < 1000 && !connectCancel_; waited += 100) Sleep(100);
         }

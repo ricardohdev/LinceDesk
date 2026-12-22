@@ -91,7 +91,7 @@ bool ClientSession::connectTo(const std::string& host, uint16_t port, const std:
     uint8_t chello[proto::kCHelloSize] = {};
     w32(chello, proto::kMagic);
     w16(chello + 4, proto::kVersion);
-    w16(chello + 6, 0);
+    w16(chello + 6, proto::CH_BUSY_NAME);
     memcpy(chello + 8, cnonce, 32);
     if (!net::sendAll(sock_, chello, sizeof(chello))) return fail(L"Falha de rede ao iniciar a conexão.");
 
@@ -138,6 +138,18 @@ bool ClientSession::connectTo(const std::string& host, uint16_t port, const std:
         if (type == proto::MSG_DISCONNECT) {
             std::wstring why = wide(std::string(reinterpret_cast<const char*>(payload.data()), payload.size()));
             return refuse(why.empty() ? L"Conexão recusada pelo computador remoto." : why);
+        }
+        if (type == proto::MSG_BUSY) {
+            busy_ = true;
+            net::ByteReader r(payload);
+            std::string name;
+            if (!r.str(name, 256)) name.clear();
+            std::wstring who;
+            for (wchar_t c : wide(name)) if (c >= 32 && c != 127 && who.size() < 64) who += c;
+            if (who.empty()) return fail(L"O computador remoto já está em uma sessão ativa. Tente novamente em instantes.");
+            // Our own name: most likely a session lost in a network drop, which the host has yet to give up on.
+            fatal_ = lstrcmpiW(who.c_str(), wide(getComputerNameUtf8()).c_str()) != 0;
+            return fail(who + L" já está conectado.");
         }
         if (type == proto::MSG_PING) { channel_.sendMsg(proto::MSG_PONG, payload); tries--; continue; }
     }

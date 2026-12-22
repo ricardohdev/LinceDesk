@@ -29,6 +29,7 @@ O LinceDesk detecta quando foi iniciado dentro de uma sessão RDP/fora do consol
 - **Ritmo de quadros configurável**: 15, 24, 30 ou 60 fps (padrão 60 fps), com temporização em microssegundos para não haver deriva contra telas de 60 Hz. Quem acessa também pode mudar, no botão de fps da janela remota, sem reconectar (não altera a configuração do host e fica salvo para as próximas conexões; precisa do beta10 nos dois PCs).
 - **Visualizador com Direct3D 11**: a placa de vídeo converte as cores e redimensiona a imagem, e cada quadro aparece assim que chega. Sem Direct3D, volta sozinho ao desenho por software (GDI, com escalonamento **AVX2**/SSE4.1 em até 4 threads).
 - **Reconexão automática**: se a rede cair, a janela remota mantém a última imagem e tenta reconectar por até 2 minutos.
+- **Um acesso por vez, com aviso**: se outra pessoa já estiver conectada, quem tenta entrar vê o nome do computador dela ("MATEUS já está conectado."). O nome só é informado a quem digitou a senha certa.
 - **Mouse e teclado completos**: botões, roda, botões laterais, teclas modificadoras e atalhos (`Alt+Tab`, tecla Windows etc.) capturados por hook de teclado.
 - **Atalhos locais no visualizador**: `F11` entra e sai da tela cheia (o `Esc` vai para o computador remoto), `Ctrl+Alt+End` pede `Ctrl+Alt+Del` ao host (veja *Limitações*).
 - **Criptografia AES-256-GCM** via Windows CNG/BCrypt (acelerada por AES-NI) em cada registro, com nonce e AAD por sequência; autenticação mútua com **PBKDF2-HMAC-SHA256** (120.000 iterações).
