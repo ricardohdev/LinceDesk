@@ -49,6 +49,7 @@ enum MsgType : uint16_t {
     MSG_CURSOR = 20,        // S->C : u8 CursorKind, then u16 system cursor id, or u16 w, h, hotX, hotY + w*h BGRA
     MSG_EXACT_TILES = 22,   // S->C : u32 frameId, u32 w, u32 h, u16 target, u16 tileCount, tiles as in MSG_VIDEO_FRAME; lossless, drawn over
                             // the current picture and acknowledged with MSG_FRAME_ACK (ids shared with MSG_VIDEO_H264)
+    MSG_REQUEST_FPS = 23,   // C->S : u16 fps, for this session only; answered with MSG_SESSION_INFO. Only after SF_SET_FPS
     MSG_FILE_ACK = 21,      // both : u32 id (one per MSG_FILE_CHUNK, after it was written to disk)
 };
 
@@ -109,6 +110,7 @@ enum SessionFlags : uint32_t {
     SF_FILES = 2,
     SF_H264 = 4,
     SF_FILE_ACK = 8, // the server acknowledges MSG_FILE_CHUNK
+    SF_SET_FPS = 16, // the server understands MSG_REQUEST_FPS
 };
 
 } // namespace proto

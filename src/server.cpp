@@ -215,8 +215,8 @@ private:
             w.i32(t.monitorIndex);
         }
         w.u16(uint16_t(targetIndex_.load()));
-        w.u16(uint16_t(fps_));
-        uint32_t flags = proto::SF_FILES | proto::SF_FILE_ACK;
+        w.u16(uint16_t(fps_.load()));
+        uint32_t flags = proto::SF_FILES | proto::SF_FILE_ACK | proto::SF_SET_FPS;
         if (server_->clipboard_.load()) flags |= proto::SF_CLIPBOARD;
         if (clientCaps_ & proto::CAP_H264) flags |= proto::SF_H264;
         w.u32(flags);
@@ -335,6 +335,14 @@ private:
                     ev.cur = idx;
                     server_->postEvent(std::move(ev));
                 }
+                return true;
+            }
+            case proto::MSG_REQUEST_FPS: {
+                uint16_t v = 0;
+                if (!r.u16(v)) return false;
+                const int f = std::clamp<int>(v, 5, 60);
+                if (fps_.exchange(f) != f) log(0, L"Taxa de quadros desta sessão alterada pelo cliente: " + std::to_wstring(f) + L" fps.");
+                sendSessionInfo();
                 return true;
             }
             case proto::MSG_FILE_OFFER:
@@ -686,7 +694,8 @@ private:
         tileComp.resize(lz4MaxCompressedSize(TS * TS * 4) + 64);
         uint32_t frameId = 0;
         uint64_t nextFrameUs = net::nowUs();
-        const uint64_t frameIntervalUs = std::max<uint64_t>(1, 1000000ull / uint64_t(fps_));
+        int seenFps = fps_, encFps = 0; // encFps: what enc was created for
+        uint64_t frameIntervalUs = 1000000ull / uint64_t(seenFps);
         uint64_t lastPing = 0;
         int capFailCount = 0;
         bool profile = GetEnvironmentVariableW(L"LINCEDESK_PROFILE", nullptr, 0) > 0;
@@ -770,19 +779,21 @@ private:
             streamSize(srcW, srcH, w, h);
             const bool larger = w > kMaxStreamW || h > kMaxStreamH;
             double px = double(w) * double(h);
-            maxKbps = std::clamp(int(px * fps_ * 0.2 / 1000.0), 4000, 30000);
+            // Same budget at any rate up to 60: choosing fewer frames buys detail in each one.
+            maxKbps = std::clamp(int(px * 60 * 0.2 / 1000.0), 4000, 30000);
+            encFps = fps_;
             if (bitrateKbps == 0) bitrateKbps = std::min(maxKbps, 8000); // LAN-friendly start; the controller backs off quickly if needed
             bitrateKbps = std::clamp(bitrateKbps, minKbps, maxKbps);
             std::wstring err;
             encGpu = server_->gpuEncode_.load();
             bool ok = false;
-            encLane.run([&] { ok = enc.init(w, h, fps_, bitrateKbps, err, encGpu); });
+            encLane.run([&] { ok = enc.init(w, h, encFps, bitrateKbps, err, encGpu); });
             if (!ok && larger) {
                 log(2, L"O codificador não aceitou a resolução nativa (" + err + L"); transmitindo em até " +
                        std::to_wstring(kMaxStreamW) + L"x" + std::to_wstring(kMaxStreamH) + L".");
                 nativeFailed = true;
                 streamSize(srcW, srcH, w, h);
-                encLane.run([&] { ok = enc.init(w, h, fps_, bitrateKbps, err, encGpu); });
+                encLane.run([&] { ok = enc.init(w, h, encFps, bitrateKbps, err, encGpu); });
             }
             if (!ok) {
                 log(2, L"H.264 indisponível neste computador (" + err + L"); usando o modo compatível (LZ4).");
@@ -858,7 +869,7 @@ private:
             if (!alive_) return false;
             int w = 0, h = 0;
             streamSize(srcW, srcH, w, h);
-            if (!enc.ready() || enc.width() != w || enc.height() != h || encGpu != server_->gpuEncode_.load()) {
+            if (!enc.ready() || enc.width() != w || enc.height() != h || encGpu != server_->gpuEncode_.load() || encFps != fps_) {
                 if (!setupEncoder(srcW, srcH)) return true; // switched to the compatible mode
                 streamSize(srcW, srcH, w, h);
                 key = true;
@@ -1044,7 +1055,7 @@ private:
             if (age > 5000000) { unacked_.clear(); exactWindow_.forget(); return false; } // never stall forever
             uint64_t base = baseDelayUs == UINT64_MAX ? 100000 : baseDelayUs;
             uint64_t limit = std::max<uint64_t>(150000, base * 2 + 60000);
-            return unacked_.size() >= size_t(std::max(2, fps_ / 3)) || age > limit;
+            return unacked_.size() >= size_t(std::max(2, fps_.load() / 3)) || age > limit;
         };
 
         // Every 500 ms: lower the bitrate when queueing delay grows, raise it slowly when the link has room.
@@ -1122,6 +1133,12 @@ private:
                 seenGpu = server_->gpuEncode_.load();
                 seenNative = server_->nativeRes_.load();
                 forceFull_ = true; // apply now, even on a static screen
+            }
+            if (const int f = fps_; f != seenFps) {
+                seenFps = f;
+                frameIntervalUs = 1000000ull / uint64_t(f);
+                nextFrameUs = nowUs;
+                forceFull_ = true; // the encoder is created again for the new rate
             }
             bool wantNow = switchTarget || forceFull_.load() || nowUs >= nextFrameUs;
             bool gated = false;
@@ -1395,7 +1412,7 @@ private:
     uint32_t targetsGen_ = 0; // bumped when targets_ is replaced
     HCURSOR lastCursor_ = nullptr; // capture thread only
     bool haveCursor_ = false;
-    int fps_;
+    std::atomic<int> fps_; // the client may change it during the session
     std::atomic<bool> alive_{true};
     std::atomic<int> targetIndex_;
     std::atomic<bool> forceFull_{true};

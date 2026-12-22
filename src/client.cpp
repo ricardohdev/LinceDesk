@@ -687,6 +687,11 @@ void ClientSession::requestTarget(int idx) {
     channel_.sendMsg(proto::MSG_REQUEST_TARGET, w.vec());
 }
 
+void ClientSession::requestFps(int fps) {
+    net::ByteWriter w; w.u16(uint16_t(fps));
+    channel_.sendMsg(proto::MSG_REQUEST_FPS, w.vec());
+}
+
 void ClientSession::sendMouse(uint8_t action, uint8_t button, int32_t data, uint16_t nx, uint16_t ny) {
     net::ByteWriter w;
     w.u8(action); w.u8(button); w.i32(data); w.u16(nx); w.u16(ny);

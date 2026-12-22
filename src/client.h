@@ -80,6 +80,7 @@ public:
 
     // Outgoing controls (thread-safe).
     void requestTarget(int idx);
+    void requestFps(int fps); // needs SF_SET_FPS
     void sendMouse(uint8_t action, uint8_t button, int32_t data, uint16_t nx, uint16_t ny);
     void sendKey(uint16_t vk, uint16_t scan, uint32_t flags);
     void sendClipboardUtf8(const std::string& text);

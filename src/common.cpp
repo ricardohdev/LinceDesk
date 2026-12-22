@@ -244,6 +244,7 @@ void Config::load() {
         try {
             if (k == "port") port = std::stoi(v);
             else if (k == "fps") fps = std::stoi(v);
+            else if (k == "viewerFps") viewerFps = std::stoi(v);
             else if (k == "monitor") monitor = std::stoi(v);
             else if (k == "requireApproval") requireApproval = (v == "1");
             else if (k == "blockLocalInput") blockLocalInput = (v == "1");
@@ -267,6 +268,7 @@ void Config::load() {
     if (port < 1024 || port > 65535) port = 47890;
     if (lastPort < 1024 || lastPort > 65535) lastPort = 47890;
     if (fps != 10 && fps != 15 && fps != 24 && fps != 30 && fps != 60) fps = 30;
+    if (viewerFps < 5 || viewerFps > 60) viewerFps = 0;
     hostPassword = unprotectSecret(hostEnc);
     if (hostPassword.size() < 6) hostPassword = generatePassword(12);
     if (recentPort < 1024 || recentPort > 65535) recentPort = 47890;
@@ -293,6 +295,7 @@ void Config::save() const {
     if (!f) return;
     f << "port=" << port << "\r\n";
     f << "fps=" << fps << "\r\n";
+    f << "viewerFps=" << viewerFps << "\r\n";
     f << "monitor=" << monitor << "\r\n";
     f << "requireApproval=" << (requireApproval ? 1 : 0) << "\r\n";
     f << "blockLocalInput=" << (blockLocalInput ? 1 : 0) << "\r\n";
@@ -451,5 +454,5 @@ bool restartAsAdmin() {
 }
 
 std::wstring exeVersionString() {
-    return L"1.0.0-beta9";
+    return L"1.0.0-beta10";
 }

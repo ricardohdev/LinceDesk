@@ -23,13 +23,15 @@ public:
     bool create();
     HWND hwnd() const { return hwnd_; }
     void setClipboardEnabled(bool v) { clipboardEnabled_ = v; }
+    // Before create(). fps 0 keeps the host's own rate; onChange receives what the user picks later.
+    void setFps(int fps, std::function<void(int)> onChange) { wantedFps_ = fps; onFpsChange_ = std::move(onChange); }
 
     // Low-level keyboard hook target (single active viewer).
     static ViewerWindow* g_hookViewer;
     LRESULT onKeyHook(WPARAM wParam, const KBDLLHOOKSTRUCT& k);
 
 private:
-    enum ButtonId { BTN_MONITOR = 1, BTN_FIT, BTN_FULL, BTN_FILE, BTN_SAS, BTN_DISC };
+    enum ButtonId { BTN_MONITOR = 1, BTN_FIT, BTN_FULL, BTN_FILE, BTN_SAS, BTN_DISC, BTN_FPS };
     struct Button {
         RECT r{};
         int id = 0;
@@ -66,6 +68,8 @@ private:
     void enterFullscreen();
     void exitFullscreen();
     void chooseMonitor();
+    void chooseFps();
+    void applyWantedFps();
     void sendFileFlow();
     void disconnectFlow();
     void handleRemoteClosed(const std::wstring& reason);
@@ -96,6 +100,9 @@ private:
     std::shared_ptr<ClientSession> session_;
     ClientSessionInfo info_;
     std::wstring address_;
+    int wantedFps_ = 0;
+    int hostFps_ = 0; // the rate the host started this session with
+    std::function<void(int)> onFpsChange_;
     std::function<void(const std::wstring&)> logFn_;
     float scale_ = 1.0f;
     float S(float v) const { return v * scale_; }

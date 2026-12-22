@@ -126,6 +126,7 @@ bool ViewerWindow::create() {
 
     video_.create(hwnd_, hInst_);
     startSession();
+    applyWantedFps();
     showToast(L"Conectado. Clique na imagem para controlar o computador remoto.", 1, 5000);
     hintUntil_ = net::nowMs() + 12000;
     ShowWindow(hwnd_, SW_SHOW);
@@ -348,6 +349,7 @@ void ViewerWindow::layoutButtons() {
     add(BTN_FILE, L"Enviar", 0xE8B7, 92);
     add(BTN_FULL, fullscreen_ ? L"Sair" : L"Tela cheia", fullscreen_ ? 0xE73F : 0xE740, 106);
     add(BTN_FIT, fitMode_ ? L"Ajustar" : L"100%", 0, 86);
+    add(BTN_FPS, std::to_wstring(info_.fps) + L" fps", 0xE9D9, 90);
     add(BTN_MONITOR, monLabel, 0xE7F4, 152);
 }
 
@@ -987,6 +989,7 @@ void ViewerWindow::finishReconnect(ReconnectResult& r) {
     framePosted_ = false;
     startSession();
     if (sameMonitors && target != info_.currentTarget) session_->requestTarget(target);
+    applyWantedFps();
     if (GetForegroundWindow() == hwnd_) installHook();
     showToast(L"Reconectado.", 1, 3500);
     if (logFn_) logFn_(L"Reconectado a " + (info_.hostName.empty() ? address_ : info_.hostName) + L".");
@@ -1024,6 +1027,44 @@ void ViewerWindow::chooseMonitor() {
     }
 }
 
+// Called once per connection, while info_ still has the host's own rate.
+void ViewerWindow::applyWantedFps() {
+    hostFps_ = info_.fps;
+    if (wantedFps_ && wantedFps_ != info_.fps && (info_.flags & proto::SF_SET_FPS)) session_->requestFps(wantedFps_);
+}
+
+void ViewerWindow::chooseFps() {
+    if (!session_ || !session_->isAlive()) return;
+    if (!(info_.flags & proto::SF_SET_FPS)) {
+        showToast(L"Para mudar o fps por aqui, atualize o LinceDesk no computador remoto (beta10 ou mais novo).", 2, 6000);
+        return;
+    }
+    static const int options[] = { 60, 30, 24, 15 };
+    static const wchar_t* const hints[] = { L"mais fluido", L"mais detalhe durante o movimento", L"", L"rede lenta" };
+    suspendHookForMenu();
+    HMENU menu = CreatePopupMenu();
+    AppendMenuW(menu, MF_STRING | (wantedFps_ == 0 ? MF_CHECKED : 0), 1, fmt(L"Usar o do computador remoto (%d fps)", hostFps_).c_str());
+    AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
+    for (int i = 0; i < 4; ++i) {
+        std::wstring label = std::to_wstring(options[i]) + L" fps";
+        if (*hints[i]) label += std::wstring(L" — ") + hints[i];
+        AppendMenuW(menu, MF_STRING | (wantedFps_ == options[i] ? MF_CHECKED : 0), UINT_PTR(i + 2), label.c_str());
+    }
+    POINT pt{ 0, 0 };
+    for (auto& b : buttons_) if (b.id == BTN_FPS) { pt.x = b.r.left; pt.y = b.r.bottom + 4; break; }
+    ClientToScreen(hwnd_, &pt);
+    SetForegroundWindow(hwnd_);
+    const int cmd = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_LEFTALIGN | TPM_TOPALIGN | TPM_RIGHTBUTTON, pt.x, pt.y, 0, hwnd_, nullptr);
+    DestroyMenu(menu);
+    PostMessageW(hwnd_, WM_NULL, 0, 0);
+    resumeHookAfterMenu();
+    if (cmd < 1) return;
+    wantedFps_ = cmd == 1 ? 0 : options[cmd - 2];
+    if (onFpsChange_) onFpsChange_(wantedFps_);
+    const int fps = wantedFps_ ? wantedFps_ : hostFps_;
+    if (session_ && fps != info_.fps) session_->requestFps(fps); // the button follows the host's answer
+}
+
 void ViewerWindow::sendFileFlow() {
     if (!session_ || !session_->isAlive()) return;
     suspendHookForMenu();
@@ -1046,6 +1087,7 @@ void ViewerWindow::sendFileFlow() {
 void ViewerWindow::onToolbarClick(int id) {
     switch (id) {
         case BTN_MONITOR: chooseMonitor(); break;
+        case BTN_FPS: chooseFps(); break;
         case BTN_FIT:
             fitMode_ = !fitMode_;
             panX_ = panY_ = 0;
@@ -1237,8 +1279,10 @@ LRESULT ViewerWindow::proc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
         case kMsgClientSessionInfo: {
             std::unique_ptr<ClientSessionInfo> i(reinterpret_cast<ClientSessionInfo*>(lParam));
             if (closing_) return 0;
+            const bool fpsOnly = i->fps != info_.fps;
             info_ = *i;
-            showToast(L"A tela do computador remoto mudou; imagem reajustada.", 1, 3500);
+            if (fpsOnly) showToast(L"Transmissão em " + std::to_wstring(info_.fps) + L" fps.", 1, 2500);
+            else showToast(L"A tela do computador remoto mudou; imagem reajustada.", 1, 3500);
             computeLayout();
             toolbarDirty_ = true;
             invalidateAll();

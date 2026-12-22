@@ -156,10 +156,10 @@ int main() {
     cbs.onClipboard = [&](const std::wstring& t) { std::lock_guard<std::mutex> lk(cbMx); remoteClip = t; gotRemoteClip = true; };
     cbs.onClosed = [&](const std::wstring& r) { std::lock_guard<std::mutex> lk(cbMx); closedReason = r; remoteClosed = true; };
     cbs.onTransfer = [&](const ClientTransferEvent& ev) { std::lock_guard<std::mutex> lk(cbMx); ctransfers.push_back(ev); };
-    std::atomic<int> notices{0}, cursors{0}, infoTargets{0};
+    std::atomic<int> notices{0}, cursors{0}, infoTargets{0}, infoFps{0};
     cbs.onNotice = [&](const std::wstring&) { notices.fetch_add(1); };
     cbs.onCursor = [&](const ClientCursor&) { cursors.fetch_add(1); };
-    cbs.onSessionInfo = [&](const ClientSessionInfo& i) { infoTargets = int(i.targets.size()); };
+    cbs.onSessionInfo = [&](const ClientSessionInfo& i) { infoTargets = int(i.targets.size()); infoFps = i.fps; };
     client->start(cbs);
 
     expect(waitFor([&] { return frames.load() > 0; }, 5000), "received video frames");
@@ -187,6 +187,29 @@ int main() {
     printf("      server sees client='%ls' ip='%ls'\n", server.clientName().c_str(), server.clientIp().c_str());
 
     expect(waitFor([&] { return cursors.load() > 0; }, 2000), "client received the pointer shape");
+    {
+        auto rate = [&] { Sleep(400); const int f0 = frames; const uint64_t t0 = net::nowMs(); Sleep(1500); return double(frames - f0) * 1000 / double(net::nowMs() - t0); };
+        expect((info.flags & proto::SF_SET_FPS) != 0, "server offers changing the frame rate");
+        SetEnvironmentVariableW(L"LINCEDESK_SYNTHETIC_CAPTURE", L"1"); // something that always moves
+        MonitorDesc sm; sm.rect = { 0, 0, 1280, 720 }; sm.primary = true; sm.label = L"Movimento"; sm.device = L"MOV";
+        setMonitorsForTest({ sm });
+        int rw = 0, rh = 0;
+        waitFor([&] { return client->frameSize(rw, rh) && rw == 1280; }, 5000);
+        client->requestFps(15);
+        expect(waitFor([&] { return infoFps.load() == 15; }, 2000), "host confirms the new frame rate");
+        const double slow = rate();
+        client->requestFps(60);
+        waitFor([&] { return infoFps.load() == 60; }, 2000);
+        const double fast = rate();
+        printf("      15 fps pedidos: %.1f; 60 fps pedidos: %.1f\n", slow, fast);
+        expect(slow > 8 && slow < 19, "15 fps applied during the session");
+        expect(fast > 25, "60 fps applied during the session");
+        client->requestFps(30);
+        waitFor([&] { return infoFps.load() == 30; }, 2000);
+        SetEnvironmentVariableW(L"LINCEDESK_SYNTHETIC_CAPTURE", nullptr);
+        setMonitorsForTest({});
+        expect(waitFor([&] { return client->frameSize(rw, rh) && rw == fw && rh == fh; }, 5000), "back to the real screen");
+    }
     client->sendSas();
     expect(waitFor([&] { return notices.load() > 0; }, 2000), "client told that Ctrl+Alt+Del is not available");
     {
