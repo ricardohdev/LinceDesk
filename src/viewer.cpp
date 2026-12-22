@@ -25,6 +25,13 @@ static LRESULT CALLBACK viewerKbHookProc(int code, WPARAM wParam, LPARAM lParam)
     return CallNextHookEx(nullptr, code, wParam, lParam);
 }
 
+namespace {
+constexpr UINT kBarTimer = 3;
+constexpr uint64_t kBarShowMs = 300; // passing by the edge, or clicking a menu of the remote program there, is not enough
+constexpr uint64_t kBarHideMs = 600;
+constexpr float kBarW = 1040.0f, kBarH = 49.0f;
+}
+
 static inline int sxFromLParam(LPARAM lp) { return int(short(LOWORD(lp))); }
 static inline int syFromLParam(LPARAM lp) { return int(short(HIWORD(lp))); }
 
@@ -206,7 +213,7 @@ RECT ViewerWindow::overlayRect(HDC hdc) const {
     const int w = std::min(W, int(theme::measureTextWidth(g, text, S(14), theme::F_REG)) + int(S(40)));
     r.left = (W - w) / 2;
     r.right = r.left + w;
-    r.top = viewRect_.top + int(S(16));
+    r.top = viewRect_.top + int(S(16)) + (barVisible_ ? int(S(kBarH)) : 0);
     r.bottom = r.top + int(S(36));
     return r;
 }
@@ -322,10 +329,15 @@ void ViewerWindow::ensureChrome(HDC ref, int W, int H) {
 
 void ViewerWindow::layoutButtons() {
     buttons_.clear();
-    if (fullscreen_) return;
     RECT rc{};
-    GetClientRect(hwnd_, &rc);
+    if (fullscreen_) {
+        const RECT bar = barRect();
+        rc.right = bar.right - bar.left;
+    } else {
+        GetClientRect(hwnd_, &rc);
+    }
     int W = rc.right;
+    const bool iconsOnly = fullscreen_ && W < int(S(850)); // small screen with large scaling
     int x = W - int(S(14));
     int top = int(S(8)), h = int(S(32));
     auto add = [&](int id, const std::wstring& label, wchar_t glyph, int logicalW) {
@@ -345,10 +357,15 @@ void ViewerWindow::layoutButtons() {
         monLabel = shortTargetLabel(info_.targets[idx].label);
     }
     add(BTN_DISC, L"Desconectar", 0, 106);
-    add(BTN_SAS, L"Ctrl+Alt+Del", 0xE72E, 116);
-    add(BTN_FILE, L"Enviar", 0xE8B7, 92);
-    add(BTN_FULL, fullscreen_ ? L"Sair" : L"Tela cheia", fullscreen_ ? 0xE73F : 0xE740, 106);
-    add(BTN_FIT, fitMode_ ? L"Ajustar" : L"100%", 0, 86);
+    add(BTN_SAS, iconsOnly ? L"" : L"Ctrl+Alt+Del", 0xE72E, iconsOnly ? 34 : 116);
+    add(BTN_FILE, iconsOnly ? L"" : L"Enviar", 0xE8B7, iconsOnly ? 34 : 92);
+    if (fullscreen_) {
+        add(BTN_F11, L"F11", 0xE765, 70); // the key itself is taken by this window
+        add(BTN_FULL, iconsOnly ? L"Sair" : L"Sair da tela cheia", 0xE73F, iconsOnly ? 70 : 158);
+    } else {
+        add(BTN_FULL, L"Tela cheia", 0xE740, 106);
+        add(BTN_FIT, fitMode_ ? L"Ajustar" : L"100%", 0, 86);
+    }
     add(BTN_FPS, std::to_wstring(info_.fps) + L" fps", 0xE9D9, 90);
     add(BTN_MONITOR, monLabel, 0xE7F4, 152);
 }
@@ -435,7 +452,7 @@ bool ViewerWindow::mapPoint(int x, int y, bool clampToImage, uint16_t& nx, uint1
 }
 
 void ViewerWindow::paintToolbar(Graphics& g, int W) {
-    int th = int(toolbarRect_.bottom - toolbarRect_.top);
+    int th = fullscreen_ ? int(S(kBarH)) : int(toolbarRect_.bottom - toolbarRect_.top);
     SolidBrush bg(theme::col(theme::kPanel));
     g.FillRectangle(&bg, 0, 0, W, th);
     Pen line(theme::col(theme::kBorder), 1.0f);
@@ -454,6 +471,7 @@ void ViewerWindow::paintToolbar(Graphics& g, int W) {
     int rtt = session_ ? session_->latencyMs() : -1;
     if (rtt >= 0) sub += L"  •  " + std::to_wstring(rtt) + L" ms";
     else sub += L"  •  conectando…";
+    if (fullscreen_ && !transferText_.empty()) sub = transferText_; // there is no status bar to show it
     theme::drawText(g, host, RectF(textX, S(5), avail, S(22)), S(15), theme::col(theme::kText), theme::F_BOLD, 0, 0, true, L"Segoe UI Semibold");
     theme::drawText(g, sub, RectF(textX, S(25), avail, S(18)), S(11.5f), theme::col(theme::kTextDim), theme::F_REG, 0, 0, true, theme::monoFont());
     (void)rightLimit;
@@ -763,12 +781,16 @@ void ViewerWindow::enterFullscreen() {
                  mi.rcMonitor.right - mi.rcMonitor.left, mi.rcMonitor.bottom - mi.rcMonitor.top,
                  SWP_FRAMECHANGED | SWP_SHOWWINDOW);
     computeLayout();
-    showToast(L"Tela cheia — pressione F11 para sair", 1, 4000);
+    barSince_ = 0;
+    SetTimer(hwnd_, kBarTimer, 50, nullptr);
+    showToast(L"Tela cheia — encoste o mouse no topo para ver as opções, ou F11 para sair", 1, 5000);
     invalidateAll();
 }
 
 void ViewerWindow::exitFullscreen() {
     if (!fullscreen_ || !hwnd_) return;
+    KillTimer(hwnd_, kBarTimer);
+    hideBar();
     fullscreen_ = false;
     SetWindowLongPtrW(hwnd_, GWL_STYLE, savedStyle_ | WS_VSCROLL | WS_HSCROLL);
     SetWindowLongPtrW(hwnd_, GWL_EXSTYLE, savedExStyle_);
@@ -781,6 +803,138 @@ void ViewerWindow::exitFullscreen() {
     invalidateAll();
     SetForegroundWindow(hwnd_);
     SetFocus(hwnd_);
+}
+
+RECT ViewerWindow::barRect() const {
+    RECT w{};
+    GetWindowRect(hwnd_, &w);
+    const int width = std::min(int(w.right - w.left), int(S(kBarW)));
+    const int left = int(w.left) + (int(w.right - w.left) - width) / 2;
+    return { left, w.top, left + width, w.top + int(S(kBarH)) };
+}
+
+// Runs on a timer while in full screen: the pointer can leave the bar without any message to this window.
+void ViewerWindow::trackBar() {
+    if (!fullscreen_ || closing_ || hookSuspended_) return; // hookSuspended_: a menu of the bar is open
+    if (GetForegroundWindow() != hwnd_) { hideBar(); return; }
+    const uint64_t now = net::nowMs();
+    POINT pt{};
+    GetCursorPos(&pt);
+    RECT r = barRect();
+    if (!barVisible_) {
+        r.bottom = r.top + 2;
+        if (dragging_ || !PtInRect(&r, pt)) barSince_ = 0;
+        else if (barSince_ == 0) barSince_ = now;
+        else if (now - barSince_ >= kBarShowMs) showBar();
+        return;
+    }
+    if (!PtInRect(&r, pt)) setHoverButton(0);
+    InflateRect(&r, int(S(12)), int(S(12)));
+    if (PtInRect(&r, pt)) barSince_ = 0;
+    else if (barSince_ == 0) barSince_ = now;
+    else if (now - barSince_ >= kBarHideMs) { hideBar(); return; }
+    if (toolbarDirty_ || now - barPaintedMs_ >= 1000) InvalidateRect(bar_, nullptr, FALSE);
+}
+
+void ViewerWindow::showBar() {
+    if (!bar_) {
+        WNDCLASSEXW wc{};
+        wc.cbSize = sizeof(wc);
+        wc.lpfnWndProc = &ViewerWindow::barProc;
+        wc.hInstance = hInst_;
+        wc.lpszClassName = L"LinceDeskBar";
+        RegisterClassExW(&wc); // fails harmlessly when already registered
+        bar_ = CreateWindowExW(WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW, wc.lpszClassName, L"", WS_POPUP, 0, 0, 16, 16,
+                               hwnd_, nullptr, hInst_, this);
+        if (!bar_) return;
+    }
+    barVisible_ = true;
+    barSince_ = 0;
+    layoutButtons();
+    const RECT r = barRect();
+    SetWindowPos(bar_, HWND_TOP, r.left, r.top, r.right - r.left, r.bottom - r.top, SWP_NOACTIVATE | SWP_SHOWWINDOW);
+    InvalidateRect(bar_, nullptr, FALSE);
+    if (!overlayText().empty()) invalidateAll(); // the message moves out of the way
+}
+
+void ViewerWindow::hideBar() {
+    barSince_ = 0;
+    if (!barVisible_) return;
+    barVisible_ = false;
+    hoverButton_ = 0;
+    if (bar_) ShowWindow(bar_, SW_HIDE);
+    if (!overlayText().empty()) invalidateAll();
+}
+
+void ViewerWindow::paintBar(HDC hdc) {
+    RECT rc{};
+    GetClientRect(bar_, &rc);
+    if (rc.right <= 0 || rc.bottom <= 0) return;
+    HDC mem = CreateCompatibleDC(hdc);
+    HBITMAP bmp = CreateCompatibleBitmap(hdc, rc.right, rc.bottom);
+    HGDIOBJ old = SelectObject(mem, bmp);
+    {
+        Graphics g(mem);
+        g.SetSmoothingMode(SmoothingModeAntiAlias);
+        g.SetTextRenderingHint(TextRenderingHintAntiAliasGridFit);
+        g.SetPixelOffsetMode(PixelOffsetModeHalf);
+        paintToolbar(g, rc.right);
+        Pen edge(theme::col(theme::kBorder), 1.0f);
+        g.DrawLine(&edge, 0.5f, 0.0f, 0.5f, float(rc.bottom));
+        g.DrawLine(&edge, float(rc.right) - 0.5f, 0.0f, float(rc.right) - 0.5f, float(rc.bottom));
+        g.Flush();
+    }
+    BitBlt(hdc, 0, 0, rc.right, rc.bottom, mem, 0, 0, SRCCOPY);
+    SelectObject(mem, old);
+    DeleteObject(bmp);
+    DeleteDC(mem);
+    toolbarDirty_ = false;
+    barPaintedMs_ = net::nowMs();
+}
+
+LRESULT CALLBACK ViewerWindow::barProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
+    if (msg == WM_NCCREATE)
+        SetWindowLongPtrW(hwnd, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(reinterpret_cast<CREATESTRUCTW*>(lParam)->lpCreateParams));
+    auto* self = reinterpret_cast<ViewerWindow*>(GetWindowLongPtrW(hwnd, GWLP_USERDATA));
+    auto buttonAt = [&](int x, int y) {
+        for (auto& b : self->buttons_) if (x >= b.r.left && x < b.r.right && y >= b.r.top && y < b.r.bottom) return b.id;
+        return 0;
+    };
+    if (self) switch (msg) {
+        case WM_MOUSEACTIVATE:
+            return MA_NOACTIVATE;
+        case WM_ERASEBKGND:
+            return 1;
+        case WM_PAINT: {
+            PAINTSTRUCT ps;
+            HDC dc = BeginPaint(hwnd, &ps);
+            self->paintBar(dc);
+            EndPaint(hwnd, &ps);
+            return 0;
+        }
+        case WM_MOUSEMOVE:
+            self->setHoverButton(buttonAt(sxFromLParam(lParam), syFromLParam(lParam)));
+            return 0;
+        case WM_LBUTTONDOWN:
+            // Posted: some of these close the remote window, and this one with it.
+            if (const int id = buttonAt(sxFromLParam(lParam), syFromLParam(lParam))) PostMessageW(self->hwnd_, WM_COMMAND, WPARAM(id), 0);
+            return 0;
+        case WM_SETCURSOR: {
+            POINT pt{};
+            GetCursorPos(&pt);
+            ScreenToClient(hwnd, &pt);
+            SetCursor(LoadCursorW(nullptr, buttonAt(pt.x, pt.y) ? IDC_HAND : IDC_ARROW));
+            return TRUE;
+        }
+    }
+    return DefWindowProcW(hwnd, msg, wParam, lParam);
+}
+
+POINT ViewerWindow::menuPoint(int buttonId) const {
+    POINT pt{ 0, 0 };
+    for (auto& b : buttons_) if (b.id == buttonId) { pt.x = b.r.left; pt.y = b.r.bottom + 4; break; }
+    ClientToScreen(fullscreen_ && bar_ ? bar_ : hwnd_, &pt);
+    return pt;
 }
 
 void ViewerWindow::releaseRemoteCursor() {
@@ -889,7 +1043,8 @@ void ViewerWindow::setHoverButton(int id) {
     if (hoverButton_ == id) return;
     hoverButton_ = id;
     toolbarDirty_ = true;
-    if (hwnd_ && !fullscreen_) InvalidateRect(hwnd_, &toolbarRect_, FALSE);
+    if (fullscreen_) { if (bar_) InvalidateRect(bar_, nullptr, FALSE); }
+    else if (hwnd_) InvalidateRect(hwnd_, &toolbarRect_, FALSE);
 }
 
 bool ViewerWindow::hitButton(int x, int y) const {
@@ -1006,9 +1161,7 @@ void ViewerWindow::chooseMonitor() {
         UINT flags = MF_STRING | (int(i) == info_.currentTarget ? MF_CHECKED : 0);
         AppendMenuW(menu, flags, UINT_PTR(i + 1), info_.targets[i].label.c_str());
     }
-    POINT pt{ 0, 0 };
-    for (auto& b : buttons_) if (b.id == BTN_MONITOR) { pt.x = b.r.left; pt.y = b.r.bottom + 4; break; }
-    ClientToScreen(hwnd_, &pt);
+    const POINT pt = menuPoint(BTN_MONITOR);
     SetForegroundWindow(hwnd_);
     int cmd = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_LEFTALIGN | TPM_TOPALIGN | TPM_RIGHTBUTTON, pt.x, pt.y, 0, hwnd_, nullptr);
     DestroyMenu(menu);
@@ -1050,9 +1203,7 @@ void ViewerWindow::chooseFps() {
         if (*hints[i]) label += std::wstring(L" — ") + hints[i];
         AppendMenuW(menu, MF_STRING | (wantedFps_ == options[i] ? MF_CHECKED : 0), UINT_PTR(i + 2), label.c_str());
     }
-    POINT pt{ 0, 0 };
-    for (auto& b : buttons_) if (b.id == BTN_FPS) { pt.x = b.r.left; pt.y = b.r.bottom + 4; break; }
-    ClientToScreen(hwnd_, &pt);
+    const POINT pt = menuPoint(BTN_FPS);
     SetForegroundWindow(hwnd_);
     const int cmd = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_LEFTALIGN | TPM_TOPALIGN | TPM_RIGHTBUTTON, pt.x, pt.y, 0, hwnd_, nullptr);
     DestroyMenu(menu);
@@ -1098,6 +1249,12 @@ void ViewerWindow::onToolbarClick(int id) {
             break;
         case BTN_FULL: toggleFullscreen(); break;
         case BTN_FILE: sendFileFlow(); break;
+        case BTN_F11:
+            if (!session_ || !session_->isAlive()) break;
+            session_->sendKey(VK_F11, 0x57, proto::KEY_DOWN);
+            session_->sendKey(VK_F11, 0x57, 0);
+            showToast(L"F11 enviado ao computador remoto.", 1, 2000);
+            break;
         case BTN_SAS:
             if (session_) session_->sendSas();
             showToast(L"Ctrl+Alt+Del solicitado ao computador remoto…", 1, 3500);
@@ -1223,6 +1380,7 @@ LRESULT ViewerWindow::proc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
             return 0;
         }
         case WM_TIMER: {
+            if (wParam == kBarTimer) { trackBar(); return 0; }
             if (wParam == 1) {
                 uint64_t now = net::nowMs();
                 if (!toastText_.empty() && now >= toastUntil_) {
@@ -1240,6 +1398,9 @@ LRESULT ViewerWindow::proc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
             }
             return 0;
         }
+        case WM_COMMAND: // buttons of the full screen bar
+            if (HIWORD(wParam) == 0 && lParam == 0 && !closing_) onToolbarClick(int(LOWORD(wParam)));
+            return 0;
         case WM_ACTIVATE: {
             if (LOWORD(wParam) == WA_INACTIVE) {
                 uninstallHook();
@@ -1453,6 +1614,9 @@ LRESULT ViewerWindow::proc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
             return 0;
         case WM_DESTROY:
             KillTimer(hwnd, 1);
+            KillTimer(hwnd, kBarTimer);
+            barVisible_ = false;
+            if (bar_) { DestroyWindow(bar_); bar_ = nullptr; }
             releaseChrome();
             video_.destroy();
             RemoveClipboardFormatListener(hwnd);

@@ -31,7 +31,7 @@ public:
     LRESULT onKeyHook(WPARAM wParam, const KBDLLHOOKSTRUCT& k);
 
 private:
-    enum ButtonId { BTN_MONITOR = 1, BTN_FIT, BTN_FULL, BTN_FILE, BTN_SAS, BTN_DISC, BTN_FPS };
+    enum ButtonId { BTN_MONITOR = 1, BTN_FIT, BTN_FULL, BTN_FILE, BTN_SAS, BTN_DISC, BTN_FPS, BTN_F11 };
     struct Button {
         RECT r{};
         int id = 0;
@@ -67,6 +67,15 @@ private:
     void toggleFullscreen();
     void enterFullscreen();
     void exitFullscreen();
+    // Full screen has no toolbar: this bar drops down when the pointer rests at the top edge. It is a window of its
+    // own because it has to stay above the Direct3D picture; it never takes the focus from the remote session.
+    static LRESULT CALLBACK barProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam);
+    RECT barRect() const; // screen coordinates
+    void trackBar();
+    void showBar();
+    void hideBar();
+    void paintBar(HDC hdc);
+    POINT menuPoint(int buttonId) const; // below that button, in screen coordinates
     void chooseMonitor();
     void chooseFps();
     void applyWantedFps();
@@ -136,6 +145,12 @@ private:
     void ensureChrome(HDC ref, int W, int H);
     std::vector<Button> buttons_;
     int hoverButton_ = 0;
+
+    // Full screen bar
+    HWND bar_ = nullptr;
+    bool barVisible_ = false;
+    uint64_t barSince_ = 0; // since when the pointer rests at the edge (hidden) or is away from the bar (shown)
+    uint64_t barPaintedMs_ = 0;
 
     // Dragging / input
     struct KeyInfo { uint16_t scan = 0; uint32_t flags = 0; };
