@@ -6,6 +6,7 @@
 #include "ui_theme.h"
 #include "common.h"
 #include "service.h"
+#include <atomic>
 #include <deque>
 #include <memory>
 #include <string>
@@ -158,6 +159,9 @@ private:
     std::wstring connectHostText_;
     uint16_t connectPort_ = 0;
     std::string connectPassword_; // of the attempt in progress
+    bool clientPassEdited_ = false; // typed since the last attempt
+    std::atomic<bool> connectWaiting_{false}; // the host is still busy with a session, trying again
+    std::atomic<bool> connectCancel_{false};
     bool showClientPassword_ = false;
     std::unique_ptr<ViewerWindow> viewer_;
 

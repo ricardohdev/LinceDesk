@@ -80,6 +80,14 @@ static int agentTest() {
         std::ifstream f(dir / "config.ini", std::ios::binary);
         const std::string saved((std::istreambuf_iterator<char>(f)), {});
         expect(saved.find("senha-recente") == std::string::npos, "recent password not stored in plain text");
+
+        expect(l.recentPasswordFor("192.168.0.50", 47999, "", false) == "senha-recente", "reconnect uses the saved password");
+        expect(l.recentPasswordFor("192.168.0.50", 47999, "nova", true) == "nova", "password just typed replaces the saved one");
+        expect(l.recentPasswordFor("192.168.0.50", 47999, "errada", false) == "senha-recente", "password already tried does not replace the saved one");
+        expect(l.recentPasswordFor("192.168.0.51", 47999, "nova", true) == "senha-recente", "password typed for another computer is not used");
+        l.recentPassword.clear();
+        expect(l.recentPasswordFor("192.168.0.50", 47999, "digitada", false) == "digitada", "nothing saved: the form password is kept");
+        expect(l.recentPasswordFor("192.168.0.51", 47999, "digitada", true).empty(), "nothing saved and another computer: asks");
     }
     cfg.save();
 

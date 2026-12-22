@@ -14,6 +14,8 @@ constexpr uint32_t kMaxClipboard = 4u * 1024u * 1024u;
 // Plaintext handshake sizes (bytes).
 constexpr int kCHelloSize = 40;  // magic(4) version(2) flags(2) clientNonce(32)
 constexpr int kSHeaderSize = 40;  // magic(4) version(2) status(2) serverNonce(32)
+// CHello flags; older servers ignore them.
+constexpr uint16_t CH_BUSY_NAME = 1; // understands MSG_BUSY: a busy server goes on to check the password instead of answering HS_BUSY
 constexpr int kProofSize = 32;
 constexpr int kAuthReplySize = 33; // ok(1) serverProof(32)
 
@@ -50,6 +52,7 @@ enum MsgType : uint16_t {
     MSG_EXACT_TILES = 22,   // S->C : u32 frameId, u32 w, u32 h, u16 target, u16 tileCount, tiles as in MSG_VIDEO_FRAME; lossless, drawn over
                             // the current picture and acknowledged with MSG_FRAME_ACK (ids shared with MSG_VIDEO_H264)
     MSG_REQUEST_FPS = 23,   // C->S : u16 fps, for this session only; answered with MSG_SESSION_INFO. Only after SF_SET_FPS
+    MSG_BUSY = 24,          // S->C : name of the computer in session (may be empty), in place of MSG_SESSION_INFO. Only after CH_BUSY_NAME
     MSG_FILE_ACK = 21,      // both : u32 id (one per MSG_FILE_CHUNK, after it was written to disk)
 };
 

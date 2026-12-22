@@ -56,6 +56,9 @@ LRESULT CALLBACK editSubclassProc(HWND h, UINT msg, WPARAM w, LPARAM l, UINT_PTR
 
 } // namespace
 
+// After a drop the host only notices the dead session, and accepts another one, when its 12 s receive timeout ends.
+constexpr uint64_t kBusyRetryMs = 15000;
+
 struct LauncherWindow::ConnectResult {
     std::shared_ptr<ClientSession> session;
     ClientSessionInfo info;
@@ -69,6 +72,7 @@ LauncherWindow::LauncherWindow(HINSTANCE hInst) : hInst_(hInst) {
 LauncherWindow::~LauncherWindow() {
     if (logo_) DestroyIcon(logo_);
     // The update worker only uses its own local data and PostMessage(hwnd); safe to detach on exit.
+    connectCancel_ = true;
     if (connectThread_.joinable()) connectThread_.join();
     drainConnectResults();
     if (viewer_) { viewer_.reset(); }
@@ -720,15 +724,22 @@ void LauncherWindow::doConnect() {
     if (connectThread_.joinable()) connectThread_.join();
     std::string hostU = utf8(host), passU = utf8(pass);
     connectPassword_ = passU;
+    clientPassEdited_ = false;
+    connectWaiting_ = false;
     HWND h = hwnd_;
-    connectThread_ = std::thread([h, hostU, passU, port] {
+    connectThread_ = std::thread([this, h, hostU, passU, port] { // joined before this window goes away
         auto* res = new ConnectResult();
-        auto session = std::make_shared<ClientSession>();
-        std::wstring err;
-        if (session->connectTo(hostU, uint16_t(port), passU, res->info, err, 6000)) {
-            res->session = session;
-        } else {
-            res->error = err;
+        const uint64_t giveUp = net::nowMs() + kBusyRetryMs;
+        for (;;) {
+            auto session = std::make_shared<ClientSession>();
+            res->error.clear();
+            if (session->connectTo(hostU, uint16_t(port), passU, res->info, res->error, 6000)) {
+                res->session = session;
+                break;
+            }
+            if (!session->hostBusy() || !session->canRetry() || connectCancel_ || net::nowMs() >= giveUp) break;
+            connectWaiting_ = true;
+            for (int waited = 0; waited < 1000 && !connectCancel_; waited += 100) Sleep(100);
         }
         if (!PostMessageW(h, kMsgConnectResult, 0, reinterpret_cast<LPARAM>(res))) {
             if (res->session) res->session->close();
@@ -738,17 +749,24 @@ void LauncherWindow::doConnect() {
     InvalidateRect(hwnd_, nullptr, FALSE);
 }
 
-// Fills the form with the last computer and connects; without a saved password it only asks for it.
+// Fills the form with the last computer and connects; without any password for it, asks for one.
 void LauncherWindow::connectRecent() {
     if (connecting_ || cfg_.recentHost.empty()) return;
+    const std::string pass = cfg_.recentPasswordFor(
+        utf8(trimW(editText(edits_[EDIT_CLIENT_IP - EDIT_HOST_PORT]))),
+        _wtoi(editText(edits_[EDIT_CLIENT_PORT - EDIT_HOST_PORT]).c_str()),
+        utf8(trimW(editText(edits_[EDIT_CLIENT_PASS - EDIT_HOST_PORT]))), clientPassEdited_);
     suppressEditEvents_ = true;
     SetWindowTextW(edits_[EDIT_CLIENT_IP - EDIT_HOST_PORT], wide(cfg_.recentHost).c_str());
     SetWindowTextW(edits_[EDIT_CLIENT_PORT - EDIT_HOST_PORT], std::to_wstring(cfg_.recentPort).c_str());
-    SetWindowTextW(edits_[EDIT_CLIENT_PASS - EDIT_HOST_PORT], wide(cfg_.recentPassword).c_str());
+    SetWindowTextW(edits_[EDIT_CLIENT_PASS - EDIT_HOST_PORT], wide(pass).c_str());
     suppressEditEvents_ = false;
     clientError_.clear();
-    if (cfg_.recentPassword.empty()) SetFocus(edits_[EDIT_CLIENT_PASS - EDIT_HOST_PORT]);
-    else doConnect();
+    if (!pass.empty()) { doConnect(); return; }
+    clientError_ = L"Digite a senha de " + wide(cfg_.recentName) + L" e clique em Conectar.";
+    if (!cfg_.rememberClientPassword) clientError_ += L" Marque “Lembrar senha” para não precisar digitar de novo.";
+    SetFocus(edits_[EDIT_CLIENT_PASS - EDIT_HOST_PORT]);
+    InvalidateRect(hwnd_, nullptr, FALSE);
 }
 
 void LauncherWindow::finishConnect(ConnectResult* res) {
@@ -819,6 +837,7 @@ void LauncherWindow::handleEditChange(int id) {
             cfg_.save();
         }
     } else if (id >= EDIT_CLIENT_IP && id <= EDIT_CLIENT_PASS) {
+        if (id == EDIT_CLIENT_PASS) clientPassEdited_ = true;
         if (!connecting_ && !clientError_.empty()) {
             clientError_.clear();
             InvalidateRect(hwnd_, nullptr, FALSE);
@@ -1372,7 +1391,8 @@ void LauncherWindow::paintClient(Graphics& g, float, float) {
     drawPrimaryButton(g, x + 28, y + 266, 524, 46, connecting_ ? L"Conectando…" : L"Conectar", hover_ == H_CLIENT_CONNECT, !connecting_, 14.0f);
 
     if (connecting_) {
-        drawText(g, L"Estabelecendo conexão segura com " + connectHostText_ + L"…", RectF(x + 28, y + 327, 524, 22), 12.0f, col(kPrimaryText), F_REG, 0, 0, true);
+        drawText(g, connectWaiting_ ? L"O outro PC ainda está encerrando uma sessão. Tentando de novo…"
+                                    : L"Estabelecendo conexão segura com " + connectHostText_ + L"…", RectF(x + 28, y + 327, 524, 22), 12.0f, col(kPrimaryText), F_REG, 0, 0, true);
     } else if (!clientError_.empty()) {
         Font font(L"Segoe UI", 12.0f, F_REG, UnitPixel);
         std::wstring er = clientError_;
@@ -1613,7 +1633,14 @@ LRESULT LauncherWindow::proc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) 
                 case H_CLIENT_RECENT: connectRecent(); break;
                 case H_CLIENT_REMEMBER: {
                     cfg_.rememberClientPassword = !cfg_.rememberClientPassword;
-                    if (cfg_.rememberClientPassword) cfg_.lastPassword = utf8(editText(edits_[EDIT_CLIENT_PASS - EDIT_HOST_PORT]));
+                    if (cfg_.rememberClientPassword) {
+                        cfg_.lastPassword = utf8(editText(edits_[EDIT_CLIENT_PASS - EDIT_HOST_PORT]));
+                        // Ticked after connecting: the last computer's card must work too.
+                        cfg_.recentPassword = cfg_.recentPasswordFor(
+                            utf8(trimW(editText(edits_[EDIT_CLIENT_IP - EDIT_HOST_PORT]))),
+                            _wtoi(editText(edits_[EDIT_CLIENT_PORT - EDIT_HOST_PORT]).c_str()),
+                            utf8(trimW(editText(edits_[EDIT_CLIENT_PASS - EDIT_HOST_PORT]))), clientPassEdited_);
+                    }
                     else { cfg_.lastPassword.clear(); cfg_.recentPassword.clear(); }
                     cfg_.save();
                     break;
@@ -1627,6 +1654,7 @@ LRESULT LauncherWindow::proc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) 
             if (wParam != 1) break;
             ++tickCount_;
             if (tickCount_ % 16 == 0) { refreshAddresses(); refreshService(); }
+            if (connecting_ && connectWaiting_ && page_ == 1) InvalidateRect(hwnd_, nullptr, FALSE);
             if (page_ == 0 && IsWindowVisible(hwnd_) && !IsIconic(hwnd_)) {
                 RECT r{ int(kLeftX * scale_) - 2, int(kCardBY * scale_) - 2, int((kLeftX + kLeftW) * scale_) + 2, int((kCardBY + kCardBH) * scale_) + 2 };
                 InvalidateRect(hwnd_, &r, FALSE);
