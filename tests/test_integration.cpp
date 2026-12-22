@@ -244,7 +244,25 @@ int main() {
         ClientSessionInfo i2; std::wstring e2;
         bool ok = second.connectTo("127.0.0.1", 47901, "senha-teste-123", i2, e2);
         expect(!ok && second.hostBusy() && second.canRetry(), "second client rejected as busy");
+        const std::wstring me = wide(getComputerNameUtf8());
+        expect(e2 == me + L" já está conectado.", "busy answer names the connected computer");
         printf("      motivo: %ls\n", e2.c_str());
+
+        ClientSession wrong;
+        ok = wrong.connectTo("127.0.0.1", 47901, "senha-errada", i2, e2);
+        expect(!ok && !wrong.hostBusy() && e2.find(me) == std::wstring::npos, "wrong password is not told who is connected");
+
+        // Clients before MSG_BUSY send no flags and still get the plain busy status, without any name.
+        std::wstring te;
+        SOCKET s = net::tcpConnect("127.0.0.1", 47901, 2000, te);
+        uint8_t hello[proto::kCHelloSize] = { 'L', 'N', 'C', '1', uint8_t(proto::kVersion), 0 };
+        uint8_t header[proto::kSHeaderSize] = {};
+        net::setTimeouts(s, 3000, 3000);
+        const bool answered = net::sendAll(s, hello, sizeof(hello)) && net::recvAll(s, header, sizeof(header));
+        expect(answered && header[6] == proto::HS_BUSY && std::all_of(header + 8, header + sizeof(header), [](uint8_t b) { return b == 0; }),
+               "older client gets the plain busy status");
+        net::closeSocket(s);
+        expect(client->isAlive() && server.hasClient(), "rejected connections do not disturb the session");
     }
 
     server.setClipboardEnabled(false);
@@ -370,6 +388,33 @@ int main() {
         } else {
             printf("      motivo: %ls\n", e3.c_str());
         }
+    }
+
+    // Another computer in session: its name is shown, and trying again right away is pointless.
+    {
+        std::wstring te;
+        SOCKET s = net::tcpConnect("127.0.0.1", 47901, 2000, te);
+        net::setTimeouts(s, 5000, 5000);
+        uint8_t hello[proto::kCHelloSize] = { 'L', 'N', 'C', '1', uint8_t(proto::kVersion), 0 };
+        uint8_t header[proto::kSHeaderSize] = {}, reply[proto::kAuthReplySize] = {};
+        net::HandshakeKeys hk;
+        net::EncryptedChannel ch;
+        bool ok = net::sendAll(s, hello, sizeof(hello)) && net::recvAll(s, header, sizeof(header));
+        net::deriveHandshakeKeys("senha-nova-456", hello + 8, header + 8, hk);
+        ok = ok && net::sendAll(s, hk.clientProof, 32) && net::recvAll(s, reply, sizeof(reply)) && reply[0] == 1;
+        ch.attach(s);
+        net::ByteWriter w;
+        w.str("MATEUS");
+        w.u32(proto::kVersion);
+        ok = ok && ch.setKeys(hk.encC2S, hk.nonceC2S, hk.encS2C, hk.nonceS2C) && ch.sendMsg(proto::MSG_CLIENT_HELLO, w.vec());
+        expect(ok && waitFor([&] { return server.hasClient(); }, 3000), "other computer connected");
+        ClientSession second;
+        ClientSessionInfo i2; std::wstring e2;
+        ok = second.connectTo("127.0.0.1", 47901, "senha-nova-456", i2, e2);
+        expect(!ok && second.hostBusy() && !second.canRetry() && e2 == L"MATEUS já está conectado.", "name of the other computer shown");
+        ch.attach(INVALID_SOCKET);
+        net::closeSocket(s);
+        waitFor([&] { return !server.hasClient(); }, 5000);
     }
 
     client->close();
