@@ -94,6 +94,7 @@ private:
     void toggleClipboard();
     void toggleKeepAwake();
     void toggleGpuEncode();
+    void toggleHevc();
     void toggleNativeResolution();
     void toggleSharp();
     void freeFirewall();

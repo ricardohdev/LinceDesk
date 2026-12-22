@@ -1,6 +1,8 @@
 #include "h264.h"
 #include "workpool.h"
 #include <windows.h>
+#include <d3d11.h>
+#include <dxgi.h>
 #include <mfapi.h>
 #include <mfidl.h>
 #include <mftransform.h>
@@ -8,6 +10,7 @@
 #include <codecapi.h>
 #include <strmif.h>
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <condition_variable>
 #include <cstring>
@@ -82,9 +85,12 @@ IMFTransform* findMft(const GUID& category, const GUID& inSub, const GUID& outSu
     return t;
 }
 
-std::vector<IMFActivate*> hardwareEncoders() {
+const GUID& subtype(Codec c) { return c == Codec::HEVC ? MFVideoFormat_HEVC : MFVideoFormat_H264; }
+const wchar_t* codecName(Codec c) { return c == Codec::HEVC ? L"H.265" : L"H.264"; }
+
+std::vector<IMFActivate*> hardwareEncoders(Codec codec) {
     MFT_REGISTER_TYPE_INFO in{ MFMediaType_Video, MFVideoFormat_NV12 };
-    MFT_REGISTER_TYPE_INFO out{ MFMediaType_Video, MFVideoFormat_H264 };
+    MFT_REGISTER_TYPE_INFO out{ MFMediaType_Video, subtype(codec) };
     IMFActivate** acts = nullptr;
     UINT32 count = 0;
     std::vector<IMFActivate*> r;
@@ -185,22 +191,60 @@ IMFSample* makeSample(DWORD bytes, IMFMediaBuffer** bufOut) {
     return s;
 }
 
-// Scans an Annex-B stream for NAL unit types.
-void nalTypes(const std::vector<uint8_t>& d, bool& hasIdr, bool& hasSps) {
-    hasIdr = hasSps = false;
-    for (size_t i = 0; i + 3 < d.size(); ++i) {
-        if (d[i] == 0 && d[i + 1] == 0 && d[i + 2] == 1) {
-            uint8_t t = d[i + 3] & 0x1F;
-            if (t == 5) hasIdr = true;
-            if (t == 7) hasSps = true;
-            i += 2;
+// Direct3D 11 device on the first video card that decodes H.265 (8-bit, 4:2:0). Null when there is none.
+ID3D11Device* createHevcDevice() {
+    IDXGIFactory1* factory = nullptr;
+    if (FAILED(CreateDXGIFactory1(__uuidof(IDXGIFactory1), reinterpret_cast<void**>(&factory)))) return nullptr;
+    ID3D11Device* found = nullptr;
+    IDXGIAdapter1* adapter = nullptr;
+    for (UINT i = 0; !found && SUCCEEDED(factory->EnumAdapters1(i, &adapter)); ++i) {
+        ID3D11Device* dev = nullptr;
+        if (SUCCEEDED(D3D11CreateDevice(adapter, D3D_DRIVER_TYPE_UNKNOWN, nullptr, D3D11_CREATE_DEVICE_VIDEO_SUPPORT, nullptr, 0,
+                                        D3D11_SDK_VERSION, &dev, nullptr, nullptr))) {
+            ID3D11VideoDevice* video = nullptr;
+            BOOL ok = FALSE;
+            if (SUCCEEDED(dev->QueryInterface(__uuidof(ID3D11VideoDevice), reinterpret_cast<void**>(&video)))) {
+                if (FAILED(video->CheckVideoDecoderFormat(&D3D11_DECODER_PROFILE_HEVC_VLD_MAIN, DXGI_FORMAT_NV12, &ok))) ok = FALSE;
+                video->Release();
+            }
+            ID3D10Multithread* mt = nullptr;
+            if (ok && SUCCEEDED(dev->QueryInterface(__uuidof(ID3D10Multithread), reinterpret_cast<void**>(&mt)))) {
+                mt->SetMultithreadProtected(TRUE); // the decoder uses the device from its own threads
+                mt->Release();
+                found = dev;
+            } else {
+                dev->Release();
+            }
         }
+        adapter->Release();
     }
+    factory->Release();
+    return found;
 }
+
+std::atomic<int> gHevcForTest{ -1 };
 
 inline uint8_t clamp8(int v) { return uint8_t(v < 0 ? 0 : (v > 255 ? 255 : v)); }
 
 } // namespace
+
+void inspectAccessUnit(Codec codec, const std::vector<uint8_t>& d, bool& hasKey, bool& hasHeaders) {
+    hasKey = hasHeaders = false;
+    for (size_t i = 0; i + 3 < d.size(); ++i) {
+        if (d[i] == 0 && d[i + 1] == 0 && d[i + 2] == 1) {
+            if (codec == Codec::HEVC) {
+                const uint8_t t = (d[i + 3] >> 1) & 0x3F;
+                if (t == 19 || t == 20) hasKey = true; // IDR_W_RADL, IDR_N_LP
+                if (t == 33) hasHeaders = true;
+            } else {
+                const uint8_t t = d[i + 3] & 0x1F;
+                if (t == 5) hasKey = true;
+                if (t == 7) hasHeaders = true;
+            }
+            i += 2;
+        }
+    }
+}
 
 // ----------------------------- color conversion -----------------------------
 
@@ -357,6 +401,29 @@ bool decoderAvailable() {
     return ok;
 }
 
+void setHevcSupportForTest(HevcSupport v) { gHevcForTest = int(v); }
+
+HevcSupport hevcDecodeSupport() {
+    if (const int t = gHevcForTest; t >= 0) return HevcSupport(t);
+    static std::once_flag once;
+    static HevcSupport result = HevcSupport::NoExtension;
+    std::call_once(once, [] {
+        if (!mfStartup()) return;
+        ComScope com;
+        com.enter();
+        std::wstring name;
+        IMFTransform* t = findMft(MFT_CATEGORY_VIDEO_DECODER, MFVideoFormat_HEVC, MFVideoFormat_NV12, name);
+        if (t) {
+            ID3D11Device* dev = createHevcDevice();
+            result = dev ? HevcSupport::Ok : HevcSupport::NoHardware;
+            safeRelease(dev);
+        }
+        safeRelease(t);
+        com.leave();
+    });
+    return result;
+}
+
 // ----------------------------------- encoder -----------------------------------
 
 struct Encoder::Impl {
@@ -364,7 +431,8 @@ struct Encoder::Impl {
     ComScope com;
     IMFTransform* mft = nullptr;
     MftEvents* events = nullptr;    // set only for hardware encoders
-    bool hardwareBroken = false;    // failed once: stay on the CPU for the rest of the session
+    bool hardwareBroken = false;    // H.264 failed once: stay on the CPU for the rest of the session
+    Codec codec = Codec::H264;
     ICodecAPI* api = nullptr;
     int w = 0, h = 0, cw = 0, ch = 0, fps = 30;
     LONGLONG frameIndex = 0;
@@ -448,6 +516,7 @@ Encoder::Encoder() : p_(new Impl) {}
 Encoder::~Encoder() { shutdown(); delete p_; }
 bool Encoder::ready() const { return p_->mft != nullptr; }
 bool Encoder::hardware() const { return p_->events != nullptr; }
+Codec Encoder::codec() const { return p_->codec; }
 int Encoder::width() const { return p_->w; }
 int Encoder::height() const { return p_->h; }
 int Encoder::codedWidth() const { return p_->cw; }
@@ -459,15 +528,19 @@ void Encoder::shutdown() {
     p_->com.leave();
 }
 
-bool Encoder::init(int width, int height, int fps, int bitrateKbps, std::wstring& err, bool allowHardware) {
+bool Encoder::init(int width, int height, int fps, int bitrateKbps, std::wstring& err, bool allowHardware, Codec codec) {
     shutdown();
-    if (width < 16 || height < 16) { err = L"Resolução pequena demais para H.264."; return false; }
+    const int least = codec == Codec::HEVC ? 48 : 16;
+    if (width < least || height < least) { err = std::wstring(L"Resolução pequena demais para ") + codecName(codec) + L"."; return false; }
     if (!mfStartup()) { err = L"Media Foundation indisponível neste Windows."; return false; }
     Impl& m = *p_;
     m.com.enter();
-    if (allowHardware && !m.hardwareBroken) {
+    m.codec = codec;
+    const bool hevc = codec == Codec::HEVC;
+    if (hevc || (allowHardware && !m.hardwareBroken)) {
         bool ok = false;
-        for (IMFActivate* act : hardwareEncoders()) {
+        err = L"nenhuma placa de vídeo com codificador compatível";
+        for (IMFActivate* act : hardwareEncoders(codec)) {
             if (!ok && SUCCEEDED(act->ActivateObject(__uuidof(IMFTransform), reinterpret_cast<void**>(&m.mft)))) {
                 WCHAR* fn = nullptr;
                 UINT32 len = 0;
@@ -484,13 +557,14 @@ bool Encoder::init(int width, int height, int fps, int bitrateKbps, std::wstring
                 if (SUCCEEDED(m.mft->QueryInterface(__uuidof(IMFMediaEventGenerator), reinterpret_cast<void**>(&gen)))) {
                     m.events = new MftEvents(gen);
                     gen->Release();
-                    ok = m.events->start() && configure(width, height, fps, bitrateKbps, err) && selfTest();
+                    ok = m.events->start() && configure(width, height, fps, bitrateKbps, err) && selfTest(err);
                 }
                 if (!ok) m.release();
             }
             act->Release();
         }
         if (ok) return true;
+        if (hevc) { shutdown(); return false; }
         m.hardwareBroken = true;
         err.clear();
     }
@@ -502,13 +576,15 @@ bool Encoder::init(int width, int height, int fps, int bitrateKbps, std::wstring
 }
 
 // Drivers can accept the format and still buffer frames, ignore keyframe requests or output garbage.
-bool Encoder::selfTest() {
+bool Encoder::selfTest(std::wstring& err) {
     Impl& m = *p_;
     const int w = m.w, h = m.h;
     std::vector<uint8_t> src(size_t(w) * h * 4), back(src.size()), au;
     Decoder dec;
-    std::wstring err;
-    if (!dec.init(m.cw, m.ch, err)) return false;
+    std::wstring decErr;
+    // The host may lack the HEVC extension, which only decoding needs. The client then reports a picture it cannot use.
+    const bool canDecode = dec.init(m.cw, m.ch, decErr, m.codec);
+    if (!canDecode && m.codec == Codec::H264) { err = decErr; return false; }
     double lastMs = 0;
     for (int i = 0; i < 4; ++i) {
         for (int y = 0; y < h; ++y)
@@ -522,15 +598,20 @@ bool Encoder::selfTest() {
         const bool wantKey = i == 0 || i == 2;
         bool key = false, got = false;
         const auto t0 = std::chrono::steady_clock::now();
-        if (!encode(src.data(), w * 4, wantKey, au, key) || au.empty() || (wantKey && !key)) return false;
+        if (!encode(src.data(), w * 4, wantKey, au, key)) { err = L"a placa de vídeo falhou ao codificar"; return false; }
+        if (au.empty()) { err = L"a placa de vídeo retém quadros"; return false; }
+        if (wantKey && !key) { err = L"a placa de vídeo ignora pedidos de quadro-chave"; return false; }
         lastMs = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
-        if (!dec.decode(au.data(), au.size(), w, h, back.data(), got) || !got) return false;
+        if (!canDecode) continue;
+        if (!dec.decode(au.data(), au.size(), w, h, back.data(), got) || !got) { err = L"o vídeo da placa não pôde ser decodificado"; return false; }
         uint64_t diff = 0, n = 0;
         for (size_t k = 0; k + 2 < src.size(); k += 4 * 37, ++n)
             for (int c = 0; c < 3; ++c) diff += uint64_t(std::abs(int(src[k + c]) - int(back[k + c])));
-        if (diff > n * 3 * 10) return false;
+        if (diff > n * 3 * 10) { err = L"a placa de vídeo gerou uma imagem errada"; return false; }
     }
-    return lastMs < 800.0 / m.fps; // leaves time for capture and sending
+    if (lastMs < 800.0 / m.fps) return true; // leaves time for capture and sending
+    err = L"placa de vídeo lenta demais: " + std::to_wstring(int(lastMs + 0.5)) + L" ms por quadro para " + std::to_wstring(m.fps) + L" fps";
+    return false;
 }
 
 bool Encoder::configure(int width, int height, int fps, int bitrateKbps, std::wstring& err) {
@@ -556,13 +637,13 @@ bool Encoder::configure(int width, int height, int fps, int bitrateKbps, std::ws
     HRESULT hr = MFCreateMediaType(&ot);
     if (SUCCEEDED(hr)) {
         ot->SetGUID(MF_MT_MAJOR_TYPE, MFMediaType_Video);
-        ot->SetGUID(MF_MT_SUBTYPE, MFVideoFormat_H264);
+        ot->SetGUID(MF_MT_SUBTYPE, subtype(m.codec));
         ot->SetUINT32(MF_MT_AVG_BITRATE, UINT32(bitrateKbps) * 1000u);
         MFSetAttributeSize(ot, MF_MT_FRAME_SIZE, UINT32(m.cw), UINT32(m.ch));
         MFSetAttributeRatio(ot, MF_MT_FRAME_RATE, UINT32(m.fps), 1);
         MFSetAttributeRatio(ot, MF_MT_PIXEL_ASPECT_RATIO, 1, 1);
         ot->SetUINT32(MF_MT_INTERLACE_MODE, MFVideoInterlace_Progressive);
-        ot->SetUINT32(MF_MT_MPEG2_PROFILE, eAVEncH264VProfile_Main);
+        ot->SetUINT32(MF_MT_MPEG2_PROFILE, m.codec == Codec::HEVC ? UINT32(eAVEncH265VProfile_Main_420_8) : UINT32(eAVEncH264VProfile_Main));
         hr = m.mft->SetOutputType(0, ot, 0);
     }
     if (SUCCEEDED(hr)) hr = MFCreateMediaType(&it);
@@ -578,7 +659,7 @@ bool Encoder::configure(int width, int height, int fps, int bitrateKbps, std::ws
     safeRelease(it);
     if (FAILED(hr)) {
         safeRelease(ot);
-        err = hrText(L"O codificador H.264 recusou o formato", hr);
+        err = hrText((std::wstring(L"O codificador ") + codecName(m.codec) + L" recusou o formato").c_str(), hr);
         return false;
     }
     IMFMediaType* cur = nullptr;
@@ -661,7 +742,7 @@ bool Encoder::encodeNv12(const std::vector<uint8_t>& nv12, bool forceKey, std::v
     }
 
     bool hasIdr = false, hasSps = false;
-    nalTypes(out, hasIdr, hasSps);
+    inspectAccessUnit(m.codec, out, hasIdr, hasSps);
     isKey = hasIdr;
     if (hasIdr && !hasSps && !m.seqHeader.empty()) out.insert(out.begin(), m.seqHeader.begin(), m.seqHeader.end());
     return true;
@@ -679,6 +760,69 @@ struct Decoder::Impl {
     DWORD outBufSize = 0;
     bool providesSamples = false;
     LONGLONG frameIndex = 0;
+    Codec codec = Codec::H264;
+    // HEVC only: the video card decodes into textures, copied to staging to be read.
+    ID3D11Device* device = nullptr;
+    ID3D11DeviceContext* context = nullptr;
+    IMFDXGIDeviceManager* manager = nullptr;
+    ID3D11Texture2D* staging = nullptr;
+    UINT stagingW = 0, stagingH = 0;
+
+    bool attachVideoCard() {
+        device = createHevcDevice();
+        if (!device) return false;
+        device->GetImmediateContext(&context);
+        UINT token = 0;
+        return SUCCEEDED(MFCreateDXGIDeviceManager(&token, &manager)) && SUCCEEDED(manager->ResetDevice(device, token)) &&
+               SUCCEEDED(mft->ProcessMessage(MFT_MESSAGE_SET_D3D_MANAGER, reinterpret_cast<ULONG_PTR>(manager)));
+    }
+
+    // Writes a decoded picture in the format decode() promises. yp and uvp are the planes, availW x availH pixels.
+    static void writePicture(const uint8_t* yp, const uint8_t* uvp, LONG pitch, int availW, int availH, int outW, int outH, uint8_t* out, bool nv12) {
+        const int w = std::min(outW, availW), h = std::min(outH, availH);
+        if (!nv12) {
+            nv12ToBgra(yp, pitch, uvp, pitch, w, h, out, outW * 4);
+            return;
+        }
+        const int uvRow = (outW + 1) / 2 * 2;
+        uint8_t* uv = out + size_t(outW) * outH;
+        for (int y = 0; y < h; ++y) memcpy(out + size_t(y) * outW, yp + size_t(y) * pitch, size_t(w));
+        for (int y = 0; y < (h + 1) / 2; ++y) memcpy(uv + size_t(y) * uvRow, uvp + size_t(y) * pitch, size_t((w + 1) / 2) * 2);
+    }
+
+    // False when the buffer is not a texture of the video card, or could not be read.
+    bool readTexture(IMFMediaBuffer* buffer, int outW, int outH, uint8_t* out, bool nv12) {
+        IMFDXGIBuffer* dx = nullptr;
+        if (!device || FAILED(buffer->QueryInterface(__uuidof(IMFDXGIBuffer), reinterpret_cast<void**>(&dx)))) return false;
+        ID3D11Texture2D* tex = nullptr;
+        UINT slice = 0;
+        bool ok = SUCCEEDED(dx->GetResource(__uuidof(ID3D11Texture2D), reinterpret_cast<void**>(&tex))) && SUCCEEDED(dx->GetSubresourceIndex(&slice));
+        dx->Release();
+        if (ok) {
+            // The texture is taller than the picture (the hardware aligns it), so its own size says where the UV plane starts.
+            D3D11_TEXTURE2D_DESC d{};
+            tex->GetDesc(&d);
+            if (!staging || stagingW != d.Width || stagingH != d.Height) {
+                safeRelease(staging);
+                stagingW = d.Width; stagingH = d.Height;
+                d.MipLevels = d.ArraySize = 1;
+                d.Usage = D3D11_USAGE_STAGING;
+                d.BindFlags = d.MiscFlags = 0;
+                d.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+                if (d.Format != DXGI_FORMAT_NV12 || FAILED(device->CreateTexture2D(&d, nullptr, &staging))) staging = nullptr;
+            }
+            D3D11_MAPPED_SUBRESOURCE map{};
+            if (staging) context->CopySubresourceRegion(staging, 0, 0, 0, 0, tex, slice, nullptr);
+            ok = staging && SUCCEEDED(context->Map(staging, 0, D3D11_MAP_READ, 0, &map));
+            if (ok) {
+                const uint8_t* yp = static_cast<const uint8_t*>(map.pData);
+                writePicture(yp, yp + size_t(map.RowPitch) * stagingH, LONG(map.RowPitch), int(stagingW), int(stagingH), outW, outH, out, nv12);
+                context->Unmap(staging, 0);
+            }
+        }
+        safeRelease(tex);
+        return ok;
+    }
 
     bool configureOutput() {
         for (DWORD i = 0;; ++i) {
@@ -710,6 +854,10 @@ struct Decoder::Impl {
     void release() {
         if (mft) mft->ProcessMessage(MFT_MESSAGE_NOTIFY_END_STREAMING, 0);
         safeRelease(mft);
+        safeRelease(staging);
+        safeRelease(manager);
+        safeRelease(context);
+        safeRelease(device);
         cw = ch = 0;
         outW = outH = 0;
         frameIndex = 0;
@@ -719,6 +867,7 @@ struct Decoder::Impl {
 Decoder::Decoder() : p_(new Impl) {}
 Decoder::~Decoder() { shutdown(); delete p_; }
 bool Decoder::ready() const { return p_->mft != nullptr; }
+Codec Decoder::codec() const { return p_->codec; }
 int Decoder::codedWidth() const { return p_->cw; }
 int Decoder::codedHeight() const { return p_->ch; }
 
@@ -727,24 +876,27 @@ void Decoder::shutdown() {
     p_->com.leave();
 }
 
-bool Decoder::init(int codedW, int codedH, std::wstring& err) {
+bool Decoder::init(int codedW, int codedH, std::wstring& err, Codec codec) {
     shutdown();
     if (!mfStartup()) { err = L"Media Foundation indisponível neste Windows."; return false; }
     Impl& m = *p_;
     m.com.enter();
-    m.mft = findMft(MFT_CATEGORY_VIDEO_DECODER, MFVideoFormat_H264, MFVideoFormat_NV12, m.name);
-    if (!m.mft) { err = L"Nenhum decodificador H.264 disponível."; shutdown(); return false; }
+    m.codec = codec;
+    m.mft = findMft(MFT_CATEGORY_VIDEO_DECODER, subtype(codec), MFVideoFormat_NV12, m.name);
+    if (!m.mft) { err = std::wstring(L"Nenhum decodificador ") + codecName(codec) + L" disponível."; shutdown(); return false; }
     IMFAttributes* attrs = nullptr;
     if (SUCCEEDED(m.mft->GetAttributes(&attrs))) {
         attrs->SetUINT32(kLowLatency, TRUE); // one frame in, one frame out
         attrs->Release();
     }
+    if (codec == Codec::HEVC && !m.attachVideoCard()) { err = L"A placa de vídeo não decodifica H.265."; shutdown(); return false; }
     m.cw = codedW; m.ch = codedH;
     IMFMediaType* it = nullptr;
     HRESULT hr = MFCreateMediaType(&it);
     if (SUCCEEDED(hr)) {
         it->SetGUID(MF_MT_MAJOR_TYPE, MFMediaType_Video);
-        it->SetGUID(MF_MT_SUBTYPE, MFVideoFormat_H264);
+        it->SetGUID(MF_MT_SUBTYPE, subtype(codec));
+        if (codec == Codec::HEVC) it->SetUINT32(MF_MT_MPEG2_PROFILE, eAVEncH265VProfile_Main_420_8);
         MFSetAttributeSize(it, MF_MT_FRAME_SIZE, UINT32(codedW), UINT32(codedH));
         MFSetAttributeRatio(it, MF_MT_FRAME_RATE, 30, 1);
         MFSetAttributeRatio(it, MF_MT_PIXEL_ASPECT_RATIO, 1, 1);
@@ -752,8 +904,8 @@ bool Decoder::init(int codedW, int codedH, std::wstring& err) {
         hr = m.mft->SetInputType(0, it, 0);
         it->Release();
     }
-    if (FAILED(hr)) { err = hrText(L"O decodificador H.264 recusou o formato", hr); shutdown(); return false; }
-    if (!m.configureOutput()) { err = L"O decodificador H.264 não oferece saída NV12."; shutdown(); return false; }
+    if (FAILED(hr)) { err = hrText((std::wstring(L"O decodificador ") + codecName(codec) + L" recusou o formato").c_str(), hr); shutdown(); return false; }
+    if (!m.configureOutput()) { err = std::wstring(L"O decodificador ") + codecName(codec) + L" não oferece saída NV12."; shutdown(); return false; }
     m.mft->ProcessMessage(MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, 0);
     m.mft->ProcessMessage(MFT_MESSAGE_NOTIFY_START_OF_STREAM, 0);
     return true;
@@ -805,7 +957,11 @@ bool Decoder::decode(const uint8_t* data, size_t len, int outW, int outH, uint8_
             }
             if (ob.pSample) {
                 IMFMediaBuffer* ob1 = nullptr;
-                if (SUCCEEDED(ob.pSample->GetBufferByIndex(0, &ob1))) {
+                const bool haveBuffer = SUCCEEDED(ob.pSample->GetBufferByIndex(0, &ob1));
+                if (haveBuffer && m.readTexture(ob1, outW, outH, out, nv12)) {
+                    got = true;
+                    ob1->Release();
+                } else if (haveBuffer) {
                     IMF2DBuffer* b2 = nullptr;
                     BYTE* base = nullptr;
                     LONG pitch = 0;
@@ -820,19 +976,7 @@ bool Decoder::decode(const uint8_t* data, size_t len, int outW, int outH, uint8_
                         base = nullptr;
                     }
                     if (base && pitch > 0) {
-                        int w = std::min<int>(outW, int(m.outW));
-                        int h = std::min<int>(outH, int(m.outH));
-                        const uint8_t* yp = base;
-                        const uint8_t* uvp = base + size_t(pitch) * m.outH;
-                        if (nv12) {
-                            const int uvRow = (outW + 1) / 2 * 2;
-                            uint8_t* uv = out + size_t(outW) * outH;
-                            for (int y = 0; y < h; ++y) memcpy(out + size_t(y) * outW, yp + size_t(y) * pitch, size_t(w));
-                            for (int y = 0; y < (h + 1) / 2; ++y)
-                                memcpy(uv + size_t(y) * uvRow, uvp + size_t(y) * pitch, size_t((w + 1) / 2) * 2);
-                        } else {
-                            nv12ToBgra(yp, pitch, uvp, pitch, w, h, out, outW * 4);
-                        }
+                        Impl::writePicture(base, base + size_t(pitch) * m.outH, pitch, int(m.outW), int(m.outH), outW, outH, out, nv12);
                         got = true;
                     }
                     if (locked2d) b2->Unlock2D();

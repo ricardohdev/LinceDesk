@@ -44,6 +44,7 @@ struct Config {
     bool clipboardSync = true;
     bool keepAwake = true;
     bool gpuEncode = false;
+    bool hevc = false;
     bool sharp = true;
     bool nativeResolution = false;
     std::string hostPassword;

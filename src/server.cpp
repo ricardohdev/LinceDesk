@@ -225,6 +225,7 @@ private:
         uint32_t flags = proto::SF_FILES | proto::SF_FILE_ACK | proto::SF_SET_FPS;
         if (server_->clipboard_.load()) flags |= proto::SF_CLIPBOARD;
         if (clientCaps_ & proto::CAP_H264) flags |= proto::SF_H264;
+        if (server_->hevc_.load()) flags |= proto::SF_HEVC;
         w.u32(flags);
         w.u16(uint16_t(proto::kTileSize));
         return channel_.sendMsg(proto::MSG_SESSION_INFO, w.vec());
@@ -388,6 +389,8 @@ private:
                 return true;
             }
             case proto::MSG_REQUEST_KEYFRAME:
+                if (uint8_t kf = 0; r.u8(kf) && (kf & proto::KEYFRAME_NO_HEVC) && !clientRefusedHevc_.exchange(true))
+                    log(2, L"O outro computador não conseguiu mostrar o vídeo H.265; usando H.264.");
                 forceFull_ = true;
                 return true;
             case proto::MSG_SAS:
@@ -738,6 +741,11 @@ private:
         h264::Encoder enc;
         Lane encLane; // the only thread that uses enc
         bool seenGpu = server_->gpuEncode_.load(), seenNative = server_->nativeRes_.load(), seenSharp = server_->sharp_.load();
+        bool seenHevc = server_->hevc_.load();
+        std::atomic<bool> hevcFailed{false}; // the lane sets it too
+        auto wantHevc = [&] {
+            return server_->hevc_.load() && (clientCaps_ & proto::CAP_HEVC) && !hevcFailed && !clientRefusedHevc_;
+        };
         bool encGpu = false; // what the user asked for when enc was created
         bool h264Active = false, h264Failed = false, haveEncoded = false;
         int bitrateKbps = 0;
@@ -788,14 +796,25 @@ private:
             const bool larger = w > kMaxStreamW || h > kMaxStreamH;
             double px = double(w) * double(h);
             // Same budget at any rate up to 60: choosing fewer frames buys detail in each one.
-            maxKbps = std::clamp(int(px * 60 * 0.2 / 1000.0), 4000, 30000);
+            // H.265 needs about a third less for the same picture; without a lower ceiling it would just use the same network.
+            auto setBudget = [&](bool hevc) { maxKbps = std::clamp(int(px * 60 * (hevc ? 0.13 : 0.2) / 1000.0), 4000, hevc ? 20000 : 30000); };
+            setBudget(wantHevc());
             encFps = fps_;
             if (bitrateKbps == 0) bitrateKbps = std::min(maxKbps, 8000); // LAN-friendly start; the controller backs off quickly if needed
             bitrateKbps = std::clamp(bitrateKbps, minKbps, maxKbps);
             std::wstring err;
             encGpu = server_->gpuEncode_.load();
             bool ok = false;
-            encLane.run([&] { ok = enc.init(w, h, encFps, bitrateKbps, err, encGpu); });
+            if (wantHevc()) {
+                encLane.run([&] { ok = enc.init(w, h, encFps, bitrateKbps, err, true, h264::Codec::HEVC); });
+                if (!ok) {
+                    log(2, L"H.265 não disponível neste computador (" + err + L"); usando H.264.");
+                    hevcFailed = true;
+                    setBudget(false);
+                    err.clear();
+                }
+            }
+            if (!ok) encLane.run([&] { ok = enc.init(w, h, encFps, bitrateKbps, err, encGpu); });
             if (!ok && larger) {
                 log(2, L"O codificador não aceitou a resolução nativa (" + err + L"); transmitindo em até " +
                        std::to_wstring(kMaxStreamW) + L"x" + std::to_wstring(kMaxStreamH) + L".");
@@ -813,9 +832,10 @@ private:
             haveEncoded = false;
             std::wstring scaleNote = (w != srcW || h != srcH)
                 ? L" a partir da tela de " + std::to_wstring(srcW) + L"x" + std::to_wstring(srcH) : L"";
+            const bool hevc = enc.codec() == h264::Codec::HEVC;
             if (encGpu && !enc.hardware())
                 log(2, L"A placa de vídeo não pôde codificar nesta resolução e taxa de quadros; usando o processador.");
-            log(0, L"Vídeo: H.264 via " + enc.name() + L" (" + std::to_wstring(w) + L"x" + std::to_wstring(h) + scaleNote +
+            log(0, std::wstring(L"Vídeo: ") + (hevc ? L"H.265" : L"H.264") + L" via " + enc.name() + L" (" + std::to_wstring(w) + L"x" + std::to_wstring(h) + scaleNote +
                    L", " + std::to_wstring(bitrateKbps) + L" kbps iniciais, ajuste automático até " + std::to_wstring(maxKbps) + L" kbps).");
             return true;
         };
@@ -829,7 +849,12 @@ private:
             const bool encodedOk = enc.encodeNv12(nv12, key, au, isKey);
             if (profile) profEnc += net::nowUs() - pE0;
             if (!encodedOk) {
-                log(2, L"Falha no codificador H.264; reiniciando o codificador.");
+                if (enc.codec() == h264::Codec::HEVC) {
+                    log(2, L"Falha no codificador H.265; usando H.264.");
+                    hevcFailed = true;
+                } else {
+                    log(2, L"Falha no codificador H.264; reiniciando o codificador.");
+                }
                 enc.shutdown();
                 forceFull_ = true;
                 return;
@@ -843,7 +868,7 @@ private:
             fw.u32(uint32_t(w)); fw.u32(uint32_t(h));
             fw.u32(uint32_t(enc.codedWidth())); fw.u32(uint32_t(enc.codedHeight()));
             fw.u16(uint16_t(tgt));
-            fw.u8(uint8_t((isKey ? proto::H264_KEY : 0) | (keep ? proto::H264_KEEP : 0)));
+            fw.u8(uint8_t((isKey ? proto::H264_KEY : 0) | (keep ? proto::H264_KEEP : 0) | (enc.codec() == h264::Codec::HEVC ? proto::H264_HEVC : 0)));
             fw.u8(0);
             if (keep) fw.bytes(keepBits.data(), keepBits.size());
             fw.bytes(au.data(), au.size());
@@ -877,7 +902,8 @@ private:
             if (!alive_) return false;
             int w = 0, h = 0;
             streamSize(srcW, srcH, w, h);
-            if (!enc.ready() || enc.width() != w || enc.height() != h || encGpu != server_->gpuEncode_.load() || encFps != fps_) {
+            if (!enc.ready() || enc.width() != w || enc.height() != h || encGpu != server_->gpuEncode_.load() || encFps != fps_ ||
+                (enc.codec() == h264::Codec::HEVC) != wantHevc()) {
                 if (!setupEncoder(srcW, srcH)) return true; // switched to the compatible mode
                 streamSize(srcW, srcH, w, h);
                 key = true;
@@ -1193,6 +1219,12 @@ private:
                 seenNative = server_->nativeRes_.load();
                 forceFull_ = true; // apply now, even on a static screen
             }
+            if (const bool on = server_->hevc_.load(); on != seenHevc) {
+                seenHevc = on;
+                hevcFailed = false; // turning it on again tries again
+                forceFull_ = true;
+                sendSessionInfo();
+            }
             if (const int f = fps_; f != seenFps) {
                 seenFps = f;
                 frameIntervalUs = 1000000ull / uint64_t(f);
@@ -1475,6 +1507,7 @@ private:
     std::atomic<bool> alive_{true};
     std::atomic<int> targetIndex_;
     std::atomic<bool> forceFull_{true};
+    std::atomic<bool> clientRefusedHevc_{false};
     std::atomic<int> rttMs_{-1};
     uint32_t clientCaps_ = 0;
     uint64_t startMs_;
@@ -1567,6 +1600,7 @@ bool Server::start(const ServerOptions& opt, HWND notify, std::wstring& err) {
     gpuEncode_ = opt_.gpuEncode;
     nativeRes_ = opt_.nativeResolution;
     sharp_ = opt_.sharp;
+    hevc_ = opt_.hevc;
     { std::lock_guard<std::mutex> lk(passwordMx_); password_ = opt_.password; }
     {
         std::lock_guard<std::mutex> lk(targetsMx_);

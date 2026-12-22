@@ -41,10 +41,11 @@ static int agentTest() {
     cfg.fps = 30;
     cfg.monitor = -1;
     cfg.gpuEncode = true;
+    cfg.hevc = true;
     cfg.requireApproval = true;
     cfg.hostPassword = "agente=teste-123";
     Config copy;
-    expect(copy.fromServiceText(cfg.toServiceText()) && copy.port == 47914 && copy.fps == 30 && copy.monitor == -1 && copy.gpuEncode &&
+    expect(copy.fromServiceText(cfg.toServiceText()) && copy.port == 47914 && copy.fps == 30 && copy.monitor == -1 && copy.gpuEncode && copy.hevc &&
            copy.requireApproval && !copy.nativeResolution && copy.hostPassword == cfg.hostPassword, "settings survive the pipe format");
     Config bad;
     const std::string text = cfg.toServiceText();
@@ -55,6 +56,7 @@ static int agentTest() {
     cfg.requireApproval = false;
     cfg.monitor = 0;
     cfg.gpuEncode = false;
+    cfg.hevc = false;
     cfg.save();
     {
         std::ifstream f(dir / "config.ini", std::ios::binary);

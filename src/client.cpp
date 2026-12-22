@@ -121,7 +121,7 @@ bool ClientSession::connectTo(const std::string& host, uint16_t port, const std:
         w.str(getComputerNameUtf8());
         w.u32(proto::kVersion);
         w.u32((h264::decoderAvailable() ? uint32_t(proto::CAP_H264) : 0u) | uint32_t(proto::CAP_CURSOR) | uint32_t(proto::CAP_FILE_ACK) |
-              uint32_t(proto::CAP_EXACT) | uint32_t(proto::CAP_TILE_XOR));
+              (h264::hevcDecodeSupport() == h264::HevcSupport::Ok ? uint32_t(proto::CAP_HEVC) : 0u) | uint32_t(proto::CAP_EXACT) | uint32_t(proto::CAP_TILE_XOR));
         if (!channel_.sendMsg(proto::MSG_CLIENT_HELLO, w.vec())) return fail(L"Falha ao enviar o hello.");
     }
 
@@ -220,6 +220,7 @@ void ClientSession::rxLoop() {
     closeReason_.clear();
     uint64_t lastStat = net::nowMs();
     statWindowMs_ = lastStat;
+    explainHevc();
     while (alive_) {
         uint16_t type = 0;
         std::vector<uint8_t> payload;
@@ -326,6 +327,7 @@ void ClientSession::handleMessage(uint16_t type, std::vector<uint8_t>& payload, 
             info_ = info;
             targetCount_ = int(info.targets.size());
             if (cb_.onSessionInfo) cb_.onSessionInfo(info);
+            explainHevc();
             return;
         }
         case proto::MSG_CURSOR: {
@@ -588,6 +590,27 @@ void ClientSession::requestKeyframe() {
     channel_.sendMsg(proto::MSG_REQUEST_KEYFRAME, nullptr, 0);
 }
 
+void ClientSession::refuseHevc() {
+    if (hevcRefused_) return;
+    hevcRefused_ = true;
+    keyRequested_ = true;
+    decoderNeedsKey_ = true;
+    if (decoder_) decoder_->shutdown();
+    appendLogFile(L"O vídeo H.265 não funcionou neste computador; pedindo H.264.");
+    const uint8_t flags = proto::KEYFRAME_NO_HEVC;
+    channel_.sendMsg(proto::MSG_REQUEST_KEYFRAME, &flags, 1);
+}
+
+void ClientSession::explainHevc() {
+    if (hevcExplained_ || !(info_.flags & proto::SF_HEVC)) return;
+    hevcExplained_ = true;
+    const h264::HevcSupport s = h264::hevcDecodeSupport();
+    if (s == h264::HevcSupport::Ok || !cb_.onNotice) return;
+    cb_.onNotice(s == h264::HevcSupport::NoExtension
+        ? L"H.265 está ligado no servidor, mas falta neste PC a extensão de vídeo HEVC da Microsoft Store. Usando H.264."
+        : L"H.265 está ligado no servidor, mas a placa de vídeo deste PC não o decodifica. Usando H.264.");
+}
+
 bool ClientSession::applyH264(std::vector<uint8_t>& payload) {
     net::ByteReader r(payload);
     uint32_t frameId = 0, w = 0, h = 0, cw = 0, ch = 0;
@@ -605,10 +628,19 @@ bool ClientSession::applyH264(std::vector<uint8_t>& payload) {
     if (len == 0 || !r.view(au, len)) return false;
     const bool key = (flags & proto::H264_KEY) != 0;
 
+    const bool hevc = (flags & proto::H264_HEVC) != 0;
+    const h264::Codec codec = hevc ? h264::Codec::HEVC : h264::Codec::H264;
+    if (hevc && hevcRefused_) return true; // sent before the host learned about it
+
     if (!decoder_) decoder_ = std::make_unique<h264::Decoder>();
-    if (!decoder_->ready() || decoder_->codedWidth() != int(cw) || decoder_->codedHeight() != int(ch)) {
+    if (!decoder_->ready() || decoder_->codec() != codec || decoder_->codedWidth() != int(cw) || decoder_->codedHeight() != int(ch)) {
         std::wstring err;
-        if (!decoder_->init(int(cw), int(ch), err)) {
+        if (!decoder_->init(int(cw), int(ch), err, codec)) {
+            if (hevc) {
+                appendLogFile(L"H.265: " + err);
+                refuseHevc();
+                return true;
+            }
             closeReason_ = L"Falha ao iniciar o decodificador H.264: " + err;
             return false;
         }
@@ -626,6 +658,7 @@ bool ClientSession::applyH264(std::vector<uint8_t>& payload) {
     auto frame = freeFrame(nv12 ? h264::nv12Size(int(w), int(h)) : size_t(w) * h * 4);
     bool got = false;
     if (!decoder_->decode(au, len, int(w), int(h), frame->data(), got, nv12)) {
+        if (hevc && ++hevcTrouble_ >= 3) { refuseHevc(); return true; }
         // Recover instead of dropping the session: restart the decoder and ask for a fresh keyframe.
         decoder_->shutdown();
         decoderNeedsKey_ = true;
@@ -636,7 +669,10 @@ bool ClientSession::applyH264(std::vector<uint8_t>& payload) {
         decoderNeedsKey_ = false;
         keyRequested_ = false;
     }
-    if (!got) return true;
+    if (!got) {
+        if (hevc && ++hevcTrouble_ >= 3) refuseHevc();
+        return true;
+    }
     if (keep) {
         // Exact tiles stay as they are; the others take the video, in the picture shown and in the canvas alike.
         const size_t stride = size_t(w) * 4;

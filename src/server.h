@@ -23,6 +23,7 @@ struct ServerOptions {
     bool nativeResolution = false; // stream screens larger than 1920x1080 without downscaling
     bool sharp = true; // lossless picture wherever the screen is still or changes little (CAD, text)
     bool gpuEncode = false; // encode on the video card: less CPU, some more delay
+    bool hevc = false; // H.265 when both video cards can: less data for moving pictures
 };
 
 class Session;
@@ -58,6 +59,7 @@ public:
     void setPassword(const std::string& password);
     void setClipboardEnabled(bool v) { clipboard_ = v; }
     void setGpuEncode(bool v) { gpuEncode_ = v; } // applies to the current session too
+    void setHevc(bool v) { hevc_ = v; } // same
     void setSharp(bool v) { sharp_ = v; } // same
     void setNativeResolution(bool v) { nativeRes_ = v; } // same
     void setKeepAwake(bool v); // UI thread (the execution state belongs to the calling thread)
@@ -82,6 +84,7 @@ private:
     std::atomic<bool> running_{false};
     std::atomic<bool> requireApproval_{false};
     std::atomic<bool> gpuEncode_{false};
+    std::atomic<bool> hevc_{false};
     std::atomic<bool> nativeRes_{false};
     std::atomic<bool> sharp_{true};
     std::atomic<bool> clipboard_{true};

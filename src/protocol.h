@@ -45,7 +45,7 @@ enum MsgType : uint16_t {
     MSG_NOTIFY = 16,        // S->C : toast text
     MSG_VIDEO_H264 = 17,    // S->C : u32 frameId, u32 w, u32 h, u32 codedW, u32 codedH, u16 target, u8 flags, u8 0, Annex-B access unit
     MSG_FRAME_ACK = 18,     // C->S : u32 frameId (sent on receipt; drives congestion control)
-    MSG_REQUEST_KEYFRAME = 19, // C->S : decoder (re)started and needs an IDR frame
+    MSG_REQUEST_KEYFRAME = 19, // C->S : decoder (re)started and needs an IDR frame; optional u8 KeyframeFlags
     MSG_CURSOR = 20,        // S->C : u8 CursorKind, then u16 system cursor id, or u16 w, h, hotX, hotY + w*h BGRA
     MSG_EXACT_TILES = 22,   // S->C : u32 frameId, u32 w, u32 h, u16 target, u16 tileCount, tiles as in MSG_VIDEO_FRAME; lossless, drawn over
                             // the current picture and acknowledged with MSG_FRAME_ACK (ids shared with MSG_VIDEO_H264)
@@ -60,6 +60,11 @@ enum ClientCaps : uint32_t {
     CAP_FILE_ACK = 4, // acknowledges MSG_FILE_CHUNK
     CAP_EXACT = 8, // understands MSG_EXACT_TILES and H264_KEEP
     CAP_TILE_XOR = 16, // understands TILE_XOR_LZ4 in MSG_EXACT_TILES
+    CAP_HEVC = 32, // the video card decodes H.265; understands H264_HEVC
+};
+
+enum KeyframeFlags : uint8_t {
+    KEYFRAME_NO_HEVC = 1, // H.265 did not work here: use H.264 for the rest of the session
 };
 
 enum CursorKind : uint8_t {
@@ -73,6 +78,7 @@ constexpr int kMaxCursorSize = 256;
 enum H264FrameFlags : uint8_t {
     H264_KEY = 1,
     H264_KEEP = 2, // a bitmap (1 bit per kTileSize tile, row by row) precedes the access unit: set tiles are already exact, keep them
+    H264_HEVC = 4, // the access unit is H.265; everything else in the message is the same
 };
 
 enum MouseAction : uint8_t {
@@ -113,6 +119,7 @@ enum SessionFlags : uint32_t {
     SF_H264 = 4,
     SF_FILE_ACK = 8, // the server acknowledges MSG_FILE_CHUNK
     SF_SET_FPS = 16, // the server understands MSG_REQUEST_FPS
+    SF_HEVC = 32, // H.265 is turned on at the server (used only if both video cards can)
 };
 
 } // namespace proto
