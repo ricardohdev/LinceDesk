@@ -289,6 +289,7 @@ private:
                 if (!r.u8(action) || !r.u8(button) || !r.i32(data) || !r.u16(nx) || !r.u16(ny)) return false;
                 RECT tr = currentTargetRect();
                 desktop::sync();
+                if (action == proto::MOUSE_DOWN) warnIfBlocked();
                 input::injectMouse(action, button, data, nx, ny, tr);
                 lastNx_ = nx; lastNy_ = ny; haveLastPos_ = true;
                 if (action == proto::MOUSE_DOWN) {
@@ -304,6 +305,7 @@ private:
                 if (!r.u16(vk) || !r.u16(scan) || !r.u32(flags)) return false;
                 bool down = (flags & proto::KEY_DOWN) != 0;
                 desktop::sync();
+                if (down) warnIfBlocked();
                 if (!input::injectKey(vk, scan, flags)) {
                     // Retry once using MapVirtualKey when the client did not supply a scan code.
                     if (vk != 0) {
@@ -389,8 +391,7 @@ private:
                     log(0, L"Ctrl+Alt+Del enviado a pedido do cliente.");
                 } else {
                     log(2, L"Ctrl+Alt+Del pedido pelo cliente, mas o Windows não permite neste modo.");
-                    std::string t = utf8(L"O Windows remoto não permite Ctrl+Alt+Del por aqui. Para o Gerenciador de Tarefas, use Ctrl+Shift+Esc.");
-                    channel_.sendMsg(proto::MSG_NOTIFY, reinterpret_cast<const uint8_t*>(t.data()), uint32_t(t.size()));
+                    notifyClient(L"O Windows remoto não permite Ctrl+Alt+Del por aqui. Para o Gerenciador de Tarefas, use Ctrl+Shift+Esc.");
                 }
                 return true;
             case proto::MSG_DISCONNECT:
@@ -438,6 +439,30 @@ private:
             std::unique_lock<std::mutex> lk(outMx_);
             outCv_.wait_for(lk, std::chrono::milliseconds(200));
         }
+    }
+
+    void notifyClient(const std::wstring& text) {
+        const std::string t = utf8(text);
+        channel_.sendMsg(proto::MSG_NOTIFY, reinterpret_cast<const uint8_t*>(t.data()), uint32_t(t.size()));
+    }
+
+    // Clicks and keys that Windows is about to drop would look like a frozen session: tell the client why.
+    void warnIfBlocked() {
+        constexpr uint64_t kRepeatMs = 10000;
+        const input::Blocked b = input::inputBlocked();
+        const uint64_t now = net::nowMs();
+        const bool isNew = b != blocked_;
+        if (isNew) blockedToldMs_ = 0;
+        blocked_ = b;
+        if (b == input::Blocked::No || (blockedToldMs_ && now - blockedToldMs_ < kRepeatMs)) return;
+        blockedToldMs_ = now;
+        const bool window = b == input::Blocked::AdminWindow;
+        notifyClient(window
+            ? L"Janela de administrador na frente: o Windows bloqueia os cliques. No outro PC, feche-a ou ative o serviço do LinceDesk."
+            : L"O outro PC está bloqueado ou com um aviso de administrador. Responda nele ou ative o serviço do LinceDesk.");
+        if (isNew) log(2, window
+            ? L"O Windows está bloqueando o mouse e o teclado do cliente: há uma janela de administrador na frente. Ative o serviço ou abra o LinceDesk como administrador."
+            : L"O Windows está bloqueando o mouse e o teclado do cliente: a tela está bloqueada ou há um aviso de administrador. Ative o serviço para acessar também nesses momentos.");
     }
 
     void releaseInputs() {
@@ -1440,6 +1465,8 @@ private:
     uint16_t lastNx_ = 0, lastNy_ = 0;
     bool haveLastPos_ = false;
     std::unordered_map<uint16_t, PressedKey> pressedKeys_;
+    input::Blocked blocked_ = input::Blocked::No;
+    uint64_t blockedToldMs_ = 0;
 
     // Transfers.
     std::atomic<uint32_t> nextFileId_{1};

@@ -182,19 +182,21 @@ LRESULT CALLBACK ViewerWindow::wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARA
 
 void ViewerWindow::setDarkTitleBar() { theme::applyTitleBar(hwnd_); }
 
-void ViewerWindow::showToast(const std::wstring& text, int kind, uint64_t durationMs) {
+void ViewerWindow::showToast(const std::wstring& text, int kind, uint64_t durationMs, bool overImage) {
+    const bool redrawImage = fullscreen_ || overImage || toastOverImage_;
     toastText_ = text;
+    toastOverImage_ = overImage;
     toastKind_ = kind;
     toastUntil_ = net::nowMs() + durationMs;
     statusDirty_ = true;
     if (!hwnd_) return;
-    if (fullscreen_) invalidateAll();
+    if (redrawImage) invalidateAll();
     else if (statusRect_.right > statusRect_.left) InvalidateRect(hwnd_, &statusRect_, FALSE);
 }
 
 std::wstring ViewerWindow::overlayText() const {
     if (reconnecting_) return L"Conexão perdida — reconectando…";
-    return fullscreen_ && net::nowMs() < toastUntil_ ? toastText_ : L"";
+    return (fullscreen_ || toastOverImage_) && net::nowMs() < toastUntil_ ? toastText_ : L"";
 }
 
 RECT ViewerWindow::overlayRect(HDC hdc) const {
@@ -1228,7 +1230,8 @@ LRESULT ViewerWindow::proc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
                 if (!toastText_.empty() && now >= toastUntil_) {
                     toastText_.clear();
                     statusDirty_ = true;
-                    if (fullscreen_) invalidateAll();
+                    if (fullscreen_ || toastOverImage_) invalidateAll();
+                    toastOverImage_ = false;
                 }
                 if (fullscreen_) break;
                 // Refresh cached chrome: status bar 4x/s (fps, mbps, toast timer) and toolbar 1x/s (latency).
@@ -1292,7 +1295,7 @@ LRESULT ViewerWindow::proc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
             auto* p = reinterpret_cast<std::wstring*>(lParam);
             std::wstring text = *p;
             delete p;
-            if (!closing_) { showToast(text, 2, 7000); if (logFn_) logFn_(text); }
+            if (!closing_) { showToast(text, 2, 7000, true); if (logFn_) logFn_(text); }
             return 0;
         }
         case kMsgClientTransfer: {

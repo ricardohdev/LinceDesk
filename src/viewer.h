@@ -78,7 +78,8 @@ private:
     struct ReconnectResult;
     void startReconnect();
     void finishReconnect(ReconnectResult& r);
-    void showToast(const std::wstring& text, int kind, uint64_t durationMs);
+    // overImage: draw it over the picture also outside full screen, where the status bar is easy to miss.
+    void showToast(const std::wstring& text, int kind, uint64_t durationMs, bool overImage = false);
     void setDarkTitleBar();
     void updateScrollbars();
     void applyRemoteClipboard(const std::wstring& text);
@@ -167,6 +168,7 @@ private:
     std::wstring transferText_;
     std::wstring toastText_;
     int toastKind_ = 0; // 1 ok, 2 warn, 3 error
+    bool toastOverImage_ = false;
     uint64_t toastUntil_ = 0;
     uint64_t hintUntil_ = 0;
     std::atomic<bool> framePosted_{false};

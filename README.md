@@ -167,6 +167,7 @@ make test     # núcleo/criptografia, H.264, integração ponta a ponta, agente 
 - Uma sessão por vez em cada host, apenas IPv4 e rede local. Pela internet, use uma VPN (sem NAT traversal).
 - Sem áudio, chat ou transferência de pastas.
 - A tela de login e os avisos do UAC só aparecem com o serviço do Windows ativo.
+- Sem o serviço, o Windows bloqueia o mouse e o teclado remotos enquanto uma janela aberta como administrador estiver na frente (um CMD, por exemplo). Quem acessa recebe um aviso. Para controlar essas janelas, ative o serviço ou abra o LinceDesk como administrador.
 - `Ctrl+Alt+Del` só é aceito se a política *SoftwareSASGeneration* do Windows permitir serviços; o LinceDesk não altera essa política e avisa quando não está disponível. Use `Ctrl+Shift+Esc` para o Gerenciador de Tarefas.
 
 ### Já entregue
