@@ -72,6 +72,7 @@ bool ClientSession::connectTo(const std::string& host, uint16_t port, const std:
     if (sock_ != INVALID_SOCKET) { err = L"Sessão já conectada."; return false; }
     host_ = host; port_ = port; password_ = password;
     fatal_ = false;
+    busy_ = false;
     auto fail = [&](const std::wstring& msg) -> bool {
         err = msg;
         if (sock_ != INVALID_SOCKET) net::closeSocket(sock_);
@@ -100,7 +101,10 @@ bool ClientSession::connectTo(const std::string& host, uint16_t port, const std:
     uint16_t version = uint16_t(sheader[4]) | (uint16_t(sheader[5]) << 8);
     uint16_t status = uint16_t(sheader[6]) | (uint16_t(sheader[7]) << 8);
     if (magic != proto::kMagic || version != proto::kVersion) return refuse(L"O computador remoto usa uma versão incompatível do LinceDesk.");
-    if (status == proto::HS_BUSY) return fail(L"O computador remoto já está em uma sessão ativa. Tente novamente em instantes.");
+    if (status == proto::HS_BUSY) {
+        busy_ = true;
+        return fail(L"O computador remoto já está em uma sessão ativa. Tente novamente em instantes.");
+    }
     if (status == proto::HS_LOCKED) return fail(L"Muitas tentativas de senha. Aguarde 30 segundos e tente novamente.");
     if (status != proto::HS_OK) return fail(L"O servidor recusou a conexão (código " + std::to_wstring(status) + L").");
 

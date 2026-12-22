@@ -243,7 +243,7 @@ int main() {
         ClientSession second;
         ClientSessionInfo i2; std::wstring e2;
         bool ok = second.connectTo("127.0.0.1", 47901, "senha-teste-123", i2, e2);
-        expect(!ok, "second client rejected as busy");
+        expect(!ok && second.hostBusy() && second.canRetry(), "second client rejected as busy");
         printf("      motivo: %ls\n", e2.c_str());
     }
 
