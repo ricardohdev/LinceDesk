@@ -757,6 +757,7 @@ void LauncherWindow::finishConnect(ConnectResult* res) {
                                                 [this](const std::wstring& t) { addLog(0, t, true); });
         viewer_->setClipboardEnabled(cfg_.clipboardSync);
         viewer_->setFps(cfg_.viewerFps, [this](int fps) { cfg_.viewerFps = fps; cfg_.save(); });
+        viewer_->setUdp(cfg_.viewerUdp, [this](bool on) { cfg_.viewerUdp = on; cfg_.save(); });
         if (!viewer_->create()) {
             viewer_.reset();
             clientError_ = L"Não foi possível abrir a janela de visualização remota.";

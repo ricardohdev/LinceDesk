@@ -231,9 +231,15 @@ void deriveHandshakeKeys(const std::string& password, const uint8_t clientNonce[
     memcpy(out.nonceC2S, tmp, 4);
     hmacWithLabels(out.master, "s2c-nonce", clientNonce, serverNonce, tmp);
     memcpy(out.nonceS2C, tmp, 4);
+    hmacWithLabels(out.master, "udp-c2s-key", clientNonce, serverNonce, out.udpC2S);
+    hmacWithLabels(out.master, "udp-s2c-key", clientNonce, serverNonce, out.udpS2C);
+    hmacWithLabels(out.master, "udp-c2s-nonce", clientNonce, serverNonce, tmp);
+    memcpy(out.udpNonceC2S, tmp, 4);
+    hmacWithLabels(out.master, "udp-s2c-nonce", clientNonce, serverNonce, tmp);
+    memcpy(out.udpNonceS2C, tmp, 4);
 }
 
-static bool initGcmKey(void*& outAlg, void*& outKey, const uint8_t key[32]) {
+bool initGcmKey(void*& outAlg, void*& outKey, const uint8_t key[32]) {
     BCRYPT_ALG_HANDLE alg = nullptr;
     BCRYPT_KEY_HANDLE k = nullptr;
     if (BCryptOpenAlgorithmProvider(&alg, BCRYPT_AES_ALGORITHM, nullptr, 0) != 0) return false;
@@ -251,6 +257,12 @@ static bool initGcmKey(void*& outAlg, void*& outKey, const uint8_t key[32]) {
     return true;
 }
 
+void releaseGcmKey(void*& alg, void*& key) {
+    if (key) BCryptDestroyKey(reinterpret_cast<BCRYPT_KEY_HANDLE>(key));
+    if (alg) BCryptCloseAlgorithmProvider(reinterpret_cast<BCRYPT_ALG_HANDLE>(alg), 0);
+    alg = key = nullptr;
+}
+
 EncryptedChannel::EncryptedChannel() = default;
 
 EncryptedChannel::~EncryptedChannel() {
@@ -259,10 +271,8 @@ EncryptedChannel::~EncryptedChannel() {
 
 void EncryptedChannel::releaseKeys() {
     keysSet_ = false;
-    if (hKeySend_) { BCryptDestroyKey(reinterpret_cast<BCRYPT_KEY_HANDLE>(hKeySend_)); hKeySend_ = nullptr; }
-    if (hKeyRecv_) { BCryptDestroyKey(reinterpret_cast<BCRYPT_KEY_HANDLE>(hKeyRecv_)); hKeyRecv_ = nullptr; }
-    if (hAlgSend_) { BCryptCloseAlgorithmProvider(reinterpret_cast<BCRYPT_ALG_HANDLE>(hAlgSend_), 0); hAlgSend_ = nullptr; }
-    if (hAlgRecv_) { BCryptCloseAlgorithmProvider(reinterpret_cast<BCRYPT_ALG_HANDLE>(hAlgRecv_), 0); hAlgRecv_ = nullptr; }
+    releaseGcmKey(hAlgSend_, hKeySend_);
+    releaseGcmKey(hAlgRecv_, hKeyRecv_);
 }
 
 void EncryptedChannel::attach(SOCKET s) {

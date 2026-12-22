@@ -9,6 +9,7 @@
 #include "scaler.h"
 #include "filelane.h"
 #include "wifi.h"
+#include "udp.h"
 #include "workpool.h"
 #include "desktop.h"
 #include <algorithm>
@@ -87,7 +88,7 @@ public:
     Session(Server* server, SOCKET sock, std::string ip, std::string clientName,
             const net::HandshakeKeys& hk, std::vector<CaptureTarget> targets, int initialTarget, int fps, uint32_t clientCaps)
         : server_(server), sock_(sock), clientIp_(std::move(ip)), clientName_(std::move(clientName)),
-          targets_(std::move(targets)), fps_(std::clamp(fps, 5, 60)), targetIndex_(initialTarget), clientCaps_(clientCaps), startMs_(net::nowMs()) {
+          hk_(hk), targets_(std::move(targets)), fps_(std::clamp(fps, 5, 60)), targetIndex_(initialTarget), clientCaps_(clientCaps), startMs_(net::nowMs()) {
         if (targets_.empty()) targets_.push_back(CaptureTarget{ 0, { 0, 0, 1, 1 }, L"Tela" });
         int clampedTarget = std::clamp(targetIndex_.load(), 0, int(targets_.size()) - 1);
         targetIndex_ = clampedTarget;
@@ -133,6 +134,12 @@ public:
         if (captureThread_.joinable()) captureThread_.join();
         if (fileThread_.joinable()) fileThread_.join();
         fileLane_.stop();
+        if (udp_.isOpen()) {
+            udp_.close();
+            const udp::SenderStats st = udp_.stats();
+            appendLogFile(L"UDP nesta sessão: " + std::to_wstring(st.packets) + L" pacotes, " + std::to_wstring(st.resent) +
+                          L" reenviados, " + std::to_wstring(st.viaTcp) + L" imagens completadas pelo TCP.");
+        }
         releaseInputs();
         server_->onSessionEnded(this);
     }
@@ -222,7 +229,7 @@ private:
         }
         w.u16(uint16_t(targetIndex_.load()));
         w.u16(uint16_t(fps_.load()));
-        uint32_t flags = proto::SF_FILES | proto::SF_FILE_ACK | proto::SF_SET_FPS;
+        uint32_t flags = proto::SF_FILES | proto::SF_FILE_ACK | proto::SF_SET_FPS | proto::SF_UDP;
         if (server_->clipboard_.load()) flags |= proto::SF_CLIPBOARD;
         if (clientCaps_ & proto::CAP_H264) flags |= proto::SF_H264;
         w.u32(flags);
@@ -351,6 +358,12 @@ private:
                 sendSessionInfo();
                 return true;
             }
+            case proto::MSG_UDP_OPEN: {
+                uint16_t port = 0;
+                if (!r.u16(port)) return false;
+                openUdp(port);
+                return true;
+            }
             case proto::MSG_FILE_OFFER:
             case proto::MSG_FILE_CHUNK:
             case proto::MSG_FILE_END:
@@ -404,6 +417,28 @@ private:
             default:
                 return true;
         }
+    }
+
+    void openUdp(uint16_t clientPort) {
+        if (clientPort != 0 && !udp_.isOpen()) {
+            udp::Sender::Hooks hooks;
+            hooks.sendTcp = [this](uint16_t type, const std::vector<uint8_t>& p) { return channel_.sendMsg(type, p); };
+            hooks.onState = [this](bool active) {
+                log(0, active ? L"Imagem transmitida por UDP." : L"Imagem transmitida por TCP.");
+                const uint8_t v = active ? 1 : 0;
+                channel_.sendMsg(proto::MSG_UDP_STATE, &v, 1);
+            };
+            if (!udp_.open(sock_, uint16_t(server_->opt_.port), hk_, std::move(hooks))) log(2, L"Não foi possível abrir a porta UDP; a imagem continua por TCP.");
+        }
+        if (udp_.isOpen()) udp_.enable(clientPort);
+        net::ByteWriter w;
+        w.u16(udp_.isOpen() ? udp_.port() : 0);
+        channel_.sendMsg(proto::MSG_UDP_READY, w.vec());
+    }
+
+    // Picture messages that start with a frame id: over UDP when it is in use, otherwise TCP. False when the connection failed.
+    bool sendFrame(uint16_t type, uint32_t id, const std::vector<uint8_t>& payload) {
+        return udp_.send(type, id, payload) || channel_.sendMsg(type, payload);
     }
 
     // Runs on the file thread; incoming_ is only touched there while the session is active.
@@ -668,6 +703,7 @@ private:
 
     // Called on the rx thread when the client confirms receipt of an H.264 frame (TCP keeps acks in order).
     void onFrameAck(uint32_t id) {
+        udp_.onAck(id);
         uint64_t now = net::nowUs();
         std::lock_guard<std::mutex> lk(ackMx_);
         while (!unacked_.empty()) {
@@ -852,7 +888,7 @@ private:
                 unacked_.push_back(SentFrame{ id, net::nowUs() });
             }
             const uint64_t pN0 = profile ? net::nowUs() : 0;
-            const bool sentOk = channel_.sendMsg(proto::MSG_VIDEO_H264, fw.vec());
+            const bool sentOk = sendFrame(proto::MSG_VIDEO_H264, id, fw.vec());
             if (profile) profNet += net::nowUs() - pN0;
             if (!sentOk) {
                 log(3, L"Falha ao enviar quadro de vídeo ao cliente; encerrando sessão.");
@@ -981,7 +1017,7 @@ private:
                 std::lock_guard<std::mutex> lk(ackMx_);
                 unacked_.push_back(SentFrame{ id, net::nowUs(), true });
             }
-            if (!channel_.sendMsg(proto::MSG_EXACT_TILES, fw.vec())) {
+            if (!sendFrame(proto::MSG_EXACT_TILES, id, fw.vec())) {
                 log(3, L"Falha ao enviar imagem ao cliente; encerrando sessão.");
                 alive_ = false;
                 ::shutdown(sock_, SD_BOTH);
@@ -1466,6 +1502,8 @@ private:
     std::string clientIp_;
     std::string clientName_;
     net::EncryptedChannel channel_;
+    const net::HandshakeKeys hk_;
+    udp::Sender udp_;
     mutable std::mutex targetsMx_;
     std::vector<CaptureTarget> targets_;
     uint32_t targetsGen_ = 0; // bumped when targets_ is replaced

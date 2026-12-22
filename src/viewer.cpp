@@ -127,6 +127,7 @@ bool ViewerWindow::create() {
     video_.create(hwnd_, hInst_);
     startSession();
     applyWantedFps();
+    applyWantedUdp();
     showToast(L"Conectado. Clique na imagem para controlar o computador remoto.", 1, 5000);
     hintUntil_ = net::nowMs() + 12000;
     ShowWindow(hwnd_, SW_SHOW);
@@ -156,6 +157,9 @@ void ViewerWindow::startSession() {
     };
     cbs.onNotice = [this](const std::wstring& t) {
         if (hwnd_) PostMessageW(hwnd_, kMsgClientNotice, 0, reinterpret_cast<LPARAM>(new std::wstring(t)));
+    };
+    cbs.onUdp = [this](bool active) {
+        if (hwnd_) PostMessageW(hwnd_, kMsgClientUdp, active ? 1 : 0, 0);
     };
     cbs.onSessionInfo = [this](const ClientSessionInfo& i) {
         if (hwnd_) PostMessageW(hwnd_, kMsgClientSessionInfo, 0, reinterpret_cast<LPARAM>(new ClientSessionInfo(i)));
@@ -506,8 +510,9 @@ void ViewerWindow::paintStatus(Graphics& g, int W, int H) {
     x += S(14);
     theme::drawText(g, state, RectF(x, textTop, S(100), S(18)), fh, theme::col(stateCol), theme::F_BOLD, 0, 0, false, L"Segoe UI Semibold");
     x += theme::measureTextWidth(g, state, fh, theme::F_BOLD, L"Segoe UI Semibold") + S(10);
-    std::wstring stats = fmt(L"%.0f fps  •  %.2f MB/s  •  %d×%d", renderedFps_, session_ ? session_->mbps() : 0.0, frameW_, frameH_);
-    theme::drawText(g, stats, RectF(x, textTop, S(260), S(18)), fh, theme::col(theme::kTextDim), theme::F_REG, 0, 0, false);
+    std::wstring stats = fmt(L"%.0f fps  •  %.2f MB/s  •  %d×%d%ls", renderedFps_, session_ ? session_->mbps() : 0.0, frameW_, frameH_,
+                             udpActive_ ? L"  •  UDP" : L"");
+    theme::drawText(g, stats, RectF(x, textTop, S(310), S(18)), fh, theme::col(theme::kTextDim), theme::F_REG, 0, 0, false);
     float statsW = theme::measureTextWidth(g, stats, fh, theme::F_REG) + S(28);
 
     uint64_t now = net::nowMs();
@@ -996,6 +1001,7 @@ void ViewerWindow::finishReconnect(ReconnectResult& r) {
     startSession();
     if (sameMonitors && target != info_.currentTarget) session_->requestTarget(target);
     applyWantedFps();
+    applyWantedUdp();
     if (GetForegroundWindow() == hwnd_) installHook();
     showToast(L"Reconectado.", 1, 3500);
     if (logFn_) logFn_(L"Reconectado a " + (info_.hostName.empty() ? address_ : info_.hostName) + L".");
@@ -1039,6 +1045,21 @@ void ViewerWindow::applyWantedFps() {
     if (wantedFps_ && wantedFps_ != info_.fps && (info_.flags & proto::SF_SET_FPS)) session_->requestFps(wantedFps_);
 }
 
+// Called once per connection: every session starts over TCP.
+void ViewerWindow::applyWantedUdp() {
+    udpActive_ = false;
+    if (wantUdp_ && (info_.flags & proto::SF_UDP)) session_->setUdp(true);
+}
+
+void ViewerWindow::onUdpState(bool active) {
+    if (logFn_ && (active != udpActive_ || wantUdp_)) logFn_(active ? L"Imagem recebida por UDP." : L"Imagem recebida por TCP.");
+    if (active) showToast(L"Transmissão por UDP ativa.", 1, 3500);
+    else if (wantUdp_) showToast(L"O UDP não está passando pela rede ou pelo firewall; a imagem continua por TCP.", 2, 7000);
+    else if (udpActive_) showToast(L"Transmissão por TCP.", 1, 2500);
+    udpActive_ = active;
+    statusDirty_ = true;
+}
+
 void ViewerWindow::chooseFps() {
     if (!session_ || !session_->isAlive()) return;
     if (!(info_.flags & proto::SF_SET_FPS)) {
@@ -1056,6 +1077,9 @@ void ViewerWindow::chooseFps() {
         if (*hints[i]) label += std::wstring(L" — ") + hints[i];
         AppendMenuW(menu, MF_STRING | (wantedFps_ == options[i] ? MF_CHECKED : 0), UINT_PTR(i + 2), label.c_str());
     }
+    constexpr UINT kCmdUdp = 100;
+    AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
+    AppendMenuW(menu, MF_STRING | (wantUdp_ ? MF_CHECKED : 0), kCmdUdp, L"Transmitir a imagem por UDP (Wi-Fi com falhas)");
     POINT pt{ 0, 0 };
     for (auto& b : buttons_) if (b.id == BTN_FPS) { pt.x = b.r.left; pt.y = b.r.bottom + 4; break; }
     ClientToScreen(hwnd_, &pt);
@@ -1065,6 +1089,16 @@ void ViewerWindow::chooseFps() {
     PostMessageW(hwnd_, WM_NULL, 0, 0);
     resumeHookAfterMenu();
     if (cmd < 1) return;
+    if (cmd == int(kCmdUdp)) {
+        if (!(info_.flags & proto::SF_UDP)) {
+            showToast(L"Para usar UDP, atualize o LinceDesk no computador remoto.", 2, 6000);
+            return;
+        }
+        wantUdp_ = !wantUdp_;
+        if (onUdpChange_) onUdpChange_(wantUdp_);
+        if (session_) session_->setUdp(wantUdp_);
+        return;
+    }
     wantedFps_ = cmd == 1 ? 0 : options[cmd - 2];
     if (onFpsChange_) onFpsChange_(wantedFps_);
     const int fps = wantedFps_ ? wantedFps_ : hostFps_;
@@ -1303,6 +1337,9 @@ LRESULT ViewerWindow::proc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
             finishReconnect(*r);
             return 0;
         }
+        case kMsgClientUdp:
+            if (!closing_) onUdpState(wParam != 0);
+            return 0;
         case kMsgClientSessionInfo: {
             std::unique_ptr<ClientSessionInfo> i(reinterpret_cast<ClientSessionInfo*>(lParam));
             if (closing_) return 0;

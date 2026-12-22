@@ -25,6 +25,7 @@ public:
     void setClipboardEnabled(bool v) { clipboardEnabled_ = v; }
     // Before create(). fps 0 keeps the host's own rate; onChange receives what the user picks later.
     void setFps(int fps, std::function<void(int)> onChange) { wantedFps_ = fps; onFpsChange_ = std::move(onChange); }
+    void setUdp(bool on, std::function<void(bool)> onChange) { wantUdp_ = on; onUdpChange_ = std::move(onChange); } // same
 
     // Low-level keyboard hook target (single active viewer).
     static ViewerWindow* g_hookViewer;
@@ -72,6 +73,8 @@ private:
     void chooseMonitor();
     void chooseFps();
     void applyWantedFps();
+    void applyWantedUdp();
+    void onUdpState(bool active);
     void sendFileFlow();
     void disconnectFlow();
     void handleRemoteClosed(const std::wstring& reason);
@@ -106,6 +109,9 @@ private:
     int wantedFps_ = 0;
     int hostFps_ = 0; // the rate the host started this session with
     std::function<void(int)> onFpsChange_;
+    bool wantUdp_ = false;
+    bool udpActive_ = false;
+    std::function<void(bool)> onUdpChange_;
     std::function<void(const std::wstring&)> logFn_;
     float scale_ = 1.0f;
     float S(float v) const { return v * scale_; }

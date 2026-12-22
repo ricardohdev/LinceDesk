@@ -50,6 +50,10 @@ enum MsgType : uint16_t {
     MSG_EXACT_TILES = 22,   // S->C : u32 frameId, u32 w, u32 h, u16 target, u16 tileCount, tiles as in MSG_VIDEO_FRAME; lossless, drawn over
                             // the current picture and acknowledged with MSG_FRAME_ACK (ids shared with MSG_VIDEO_H264)
     MSG_REQUEST_FPS = 23,   // C->S : u16 fps, for this session only; answered with MSG_SESSION_INFO. Only after SF_SET_FPS
+    // 24 to 29 are free.
+    MSG_UDP_OPEN = 30,      // C->S : u16 client UDP port, 0 = picture over TCP only. Only after SF_UDP
+    MSG_UDP_READY = 31,     // S->C : u16 server UDP port, 0 = could not open one
+    MSG_UDP_STATE = 32,     // S->C : u8 1 = picture goes over UDP now (udp.h), 0 = over TCP
     MSG_FILE_ACK = 21,      // both : u32 id (one per MSG_FILE_CHUNK, after it was written to disk)
 };
 
@@ -113,6 +117,7 @@ enum SessionFlags : uint32_t {
     SF_H264 = 4,
     SF_FILE_ACK = 8, // the server acknowledges MSG_FILE_CHUNK
     SF_SET_FPS = 16, // the server understands MSG_REQUEST_FPS
+    SF_UDP = 64, // the server understands MSG_UDP_OPEN; ids of MSG_VIDEO_H264 and MSG_EXACT_TILES start at 0 and have no gaps
 };
 
 } // namespace proto

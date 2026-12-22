@@ -25,6 +25,7 @@ O LinceDesk detecta quando foi iniciado dentro de uma sessão RDP/fora do consol
 - **Nitidez para CAD**: onde a tela está parada ou muda pouco, a imagem é enviada sem perda, pixel a pixel; o vídeo H.264 cobre só o que se move muito (pan, zoom, vídeos). Linhas finas coloridas e textos ficam idênticos aos do host.
 - **Modo compatível por blocos 64×64** (quando o H.264 não está disponível): apenas regiões alteradas são enviadas, comprimidas com **LZ4** (codificação paralela em até 4 threads em quadros com muitas regiões alteradas).
 - **Ritmo de quadros configurável**: 15, 24, 30 ou 60 fps (padrão 60 fps), com temporização em microssegundos para não haver deriva contra telas de 60 Hz. Quem acessa também pode mudar, no botão de fps da janela remota, sem reconectar (vale só para a sessão; precisa do beta10 nos dois PCs).
+- **Imagem por UDP (opcional)**: para Wi-Fi que perde pacotes. No TCP, um pacote perdido segura tudo o que vem atrás; no UDP, só o pedaço perdido é reenviado. O que o UDP não entregar em 0,3 s segue também pelo TCP, então nada se perde, e a nitidez exata é mantida. Teclado, mouse e arquivos continuam sempre no TCP.
 - **Cliente rápido**: escalonamento por software com **AVX2** (média por área ao reduzir, bilinear ao ampliar) + SSE4.1/fallback escalar, em até 4 threads; barras de ferramentas e status em cache; buffer de quadro com snapshots imutáveis (o thread de recepção nunca espera a pintura).
 - **Mouse e teclado completos**: botões, roda, botões laterais, teclas modificadoras e atalhos (`Alt+Tab`, tecla Windows etc.) capturados por hook de teclado.
 - **Atalhos locais no visualizador**: `F11` entra e sai da tela cheia (o `Esc` vai para o computador remoto), `Ctrl+Alt+End` pede `Ctrl+Alt+Del` ao host (veja *Limitações*).
@@ -54,6 +55,7 @@ Dicas:
 - **Nitidez para CAD** vem ligada no menu da bandeja do servidor. Para linhas perfeitas, veja a imagem em 100% ou em tela cheia e, se a tela do servidor passar de 1080p, ligue também a resolução nativa. Os dois PCs precisam do beta9 ou mais novo.
 - Telas maiores que 1920x1080 são reduzidas para 1080p na transmissão. Para ver todos os detalhes, marque **Transmitir na resolução nativa** no menu da bandeja do servidor (até 4096x2304; gasta mais rede e processador).
 - Em **Acessar computador**, o último PC acessado aparece pelo nome. Clique nele para reconectar; se **Lembrar senha neste computador** estiver desmarcado, o LinceDesk pede só a senha.
+- Se o Wi-Fi falha muito, abra o botão de fps da janela remota e marque **Transmitir a imagem por UDP**. A escolha fica salva, e a barra de baixo mostra **UDP** quando ele está em uso. Se a rede ou o firewall bloquear o UDP, a imagem continua por TCP e um aviso aparece. Os dois PCs precisam de uma versão com essa opção.
 - **Gerar nova** troca a senha na hora, sem reiniciar o servidor.
 - Na janela remota: `F11` alterna tela cheia, **Enviar** (ou arrastar arquivos) transfere arquivos.
 
@@ -104,6 +106,7 @@ O LinceDesk não transfere nenhuma informação para outros sistemas de rede, a 
 - O log fica em `%APPDATA%\LinceDesk\lince.log` e registra qual backend de captura está em uso (`DXGI Desktop Duplication` ou `GDI BitBlt` com o motivo).
 - **Notebooks com duas GPUs**: se a captura cair para GDI com erro de duplicação não suportada, experimente forçar o `LinceDesk.exe` para a **GPU integrada** em *Configurações → Sistema → Tela → Elementos gráficos* (ou no painel da GPU). O LinceDesk não precisa da GPU dedicada: ele só usa a GPU para capturar a saída de vídeo e copia o quadro para a memória.
 - Para medir o pipeline, execute com a variável de ambiente `LINCEDESK_PROFILE=1`; o log passa a registrar `[perfil]` (host: captura, diff, codificação+envio, fps) e `[cliente]` (fps recebidos/renderizados, tempo de pintura e de escalonamento).
+- Com o UDP ligado, o log do servidor mostra no fim da sessão quantos pacotes foram enviados, quantos foram reenviados por perda e quantas imagens precisaram do TCP.
 - Quando a conexão cai, o log registra a causa informada pelo Windows e há quanto tempo a última mensagem chegou, nos dois computadores.
 - No Wi-Fi, o LinceDesk pede ao adaptador o modo de transmissão durante a sessão, que evita as pausas causadas pela busca por outras redes. O log informa se o adaptador aceitou.
 - Em redes Wi-Fi lentas, movimentos de tela inteira (pan/zoom) podem saturar o link; para uso intenso, prefira cabo Gigabit.
@@ -115,6 +118,7 @@ O LinceDesk não transfere nenhuma informação para outros sistemas de rede, a 
 - Provas mútuas: `HMAC-SHA256(master, "client-proof"/"server-proof" || nonces)`.
 - Chaves AES-256 independentes por direção (`c2s-key`, `s2c-key`) e prefixos de nonce de 4 bytes.
 - Registro: `[len u32][tipo u16][flags u16][ciphertext][tag 16]`; nonce = prefixo(4) || sequência(8) e AAD = cabeçalho(8) || sequência(8).
+- UDP opcional: só é aberto durante uma sessão já autenticada, a pedido de quem acessa, e só aceita pacotes do IP do cliente. Cada pacote é `[sequência u64][ciphertext][tag 16]` em AES-256-GCM, com chaves próprias (`udp-c2s-key`, `udp-s2c-key`); pacotes repetidos, alterados ou antigos demais são descartados.
 - Senha do host e senha de cliente opcional são gravadas com DPAPI (`CryptProtectData`) em `%APPDATA%\LinceDesk\config.ini`.
 - Serviço opcional: roda como SYSTEM a partir de `Arquivos de Programas\LinceDesk`, onde só administradores gravam. A configuração e o log ficam em `data`, com leitura só para administradores e SYSTEM. A senha chega ao instalador por um pipe local restrito, e arquivos recebidos são gravados com as permissões do usuário logado.
 - Bloqueio de 30 s após 5 tentativas de senha erradas por IP.
@@ -148,6 +152,7 @@ make test     # testes de núcleo/criptografia e integração ponta a ponta
 | `src/desktop.*` | Acompanha a área de trabalho ativa (login, UAC) e age com a identidade do usuário |
 | `src/viewer.*` | Janela remota, mouse/teclado, clipboard, arquivos, tela cheia, barras em cache |
 | `src/server.*` | Servidor TCP, sessão, captura, diff por tiles, LZ4 paralelo, transferências |
+| `src/udp.*` | Caminho UDP opcional da imagem: criptografia por pacote, reenvio, ritmo e ordem dos quadros |
 | `src/client.*` | Cliente TCP, handshake, snapshots de quadro, arquivos |
 | `src/capture.*` | Enumeração de monitores, captura DXGI Desktop Duplication + fallback GDI |
 | `src/scaler.*` | Redimensionamento BGRA rápido (área/bilinear, AVX2/SSE4.1, até 4 threads) |

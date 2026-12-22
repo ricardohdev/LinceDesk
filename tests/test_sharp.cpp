@@ -60,8 +60,8 @@ struct Relay {
     }
 };
 
-static void run(double mbps, bool sharp, uint16_t port, bool gpu = false) {
-    printf("\n--- %s, nitidez %s%s\n", mbps > 0 ? (std::to_string(int(mbps)) + " Mbps").c_str() : "rede local livre", sharp ? "ligada" : "desligada", gpu ? ", placa de video" : "");
+static void run(double mbps, bool sharp, uint16_t port, bool gpu = false, int udpLoss = -1) {
+    printf("\n--- %s, nitidez %s%s\n", mbps > 0 ? (std::to_string(int(mbps)) + " Mbps").c_str() : "rede local livre", sharp ? "ligada" : "desligada", gpu ? ", placa de video" : udpLoss >= 0 ? (", UDP com perda de " + std::to_string(udpLoss) + "%").c_str() : "");
     const int W = 1920, H = 1080;
     ScreenCapturer ref;
     std::wstring err;
@@ -88,8 +88,16 @@ static void run(double mbps, bool sharp, uint16_t port, bool gpu = false) {
         std::atomic<int> frames{0};
         ClientCallbacks cb;
         cb.onFrame = [&] { ++frames; };
+        std::atomic<int> udpState{-1};
+        cb.onUdp = [&](bool on) { udpState = on ? 1 : 0; };
         c.setNv12Output(true);
         c.start(cb);
+        if (udpLoss >= 0) { // the relay only sees TCP; UDP goes straight to the server
+            udp::testLossPercent = udpLoss;
+            c.setUdp(true);
+            for (int i = 0; i < 500 && udpState != 1; ++i) Sleep(10);
+            expect(udpState == 1, "UDP comes into use");
+        }
 
         // Wrong pixels and mean error per channel against the still drawing.
         auto compare = [&](double& mean) {
@@ -143,7 +151,7 @@ static void run(double mbps, bool sharp, uint16_t port, bool gpu = false) {
         }
         const uint64_t crossBytes = relay.bytes, crossT0 = net::nowMs();
         measure(L"cross", "cursor em cruz", 2500);
-        if (sharp && mbps == 0) {
+        if (sharp && mbps == 0 && udpLoss < 0) {
             const double crossMbps = double(relay.bytes - crossBytes) * 8 / 1000 / double(net::nowMs() - crossT0);
             expect(crossMbps < 12, "a moving crosshair costs little");
         }
@@ -171,7 +179,19 @@ static void run(double mbps, bool sharp, uint16_t port, bool gpu = false) {
             server.setSharp(true);
             expect(untilExact(5000) >= 0, "exact after switching off and on");
         }
+        if (udpLoss >= 0) {
+            const uint64_t tcpBytes = relay.bytes;
+            measure(L"cross", "cursor em cruz, bytes do TCP", 1500);
+            expect(relay.bytes - tcpBytes < 60000, "the picture does not use TCP");
+            c.setUdp(false); // while the picture is moving
+            for (int i = 0; i < 300 && udpState != 0; ++i) Sleep(10);
+            expect(udpState == 0, "UDP turned off");
+            measure(L"cross", "de volta ao TCP", 1000);
+            scene(L"still");
+            expect(untilExact(8000) >= 0, "exact after going back to TCP");
+        }
         c.close();
+        udp::testLossPercent = 0;
     }
     server.stop();
 }
@@ -188,6 +208,7 @@ int main(int argc, char** argv) {
     if (argc > 2) gFps = atoi(argv[2]);
     run(0, true, 47921);
     run(20, true, 47923);
+    run(0, true, 47931, false, 3);
     if (argc > 1) { // comparison figures only
         run(0, false, 47925);
         run(20, false, 47927);

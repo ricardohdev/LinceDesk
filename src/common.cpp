@@ -245,6 +245,7 @@ void Config::load() {
             if (k == "port") port = std::stoi(v);
             else if (k == "fps") fps = std::stoi(v);
             else if (k == "viewerFps") viewerFps = std::stoi(v);
+            else if (k == "viewerUdp") viewerUdp = (v == "1");
             else if (k == "monitor") monitor = std::stoi(v);
             else if (k == "requireApproval") requireApproval = (v == "1");
             else if (k == "blockLocalInput") blockLocalInput = (v == "1");
@@ -296,6 +297,7 @@ void Config::save() const {
     f << "port=" << port << "\r\n";
     f << "fps=" << fps << "\r\n";
     f << "viewerFps=" << viewerFps << "\r\n";
+    f << "viewerUdp=" << (viewerUdp ? 1 : 0) << "\r\n";
     f << "monitor=" << monitor << "\r\n";
     f << "requireApproval=" << (requireApproval ? 1 : 0) << "\r\n";
     f << "blockLocalInput=" << (blockLocalInput ? 1 : 0) << "\r\n";
