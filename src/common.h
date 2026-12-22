@@ -15,7 +15,10 @@ std::wstring wide(const std::string& s);
 std::wstring getExePath();
 std::wstring getExeDir();
 std::wstring getAppDataDir();
-std::wstring getReceivedDir();
+// Service only: settings and log go to dir, and secrets are tied to the machine instead of the user (dir must be
+// readable by administrators only).
+void setServiceDataDir(const std::wstring& dir);
+std::wstring getReceivedDir(HANDLE userToken = nullptr);
 void appendLogFile(const std::wstring& line);
 std::string nowTimeStringUtf8();
 std::string getComputerNameUtf8();
@@ -48,6 +51,9 @@ struct Config {
 
     void load();
     void save() const;
+    // Host settings handed to the elevated installer through a private pipe (the password is in plain text).
+    std::string toServiceText() const;
+    bool fromServiceText(const std::string& text);
 };
 
 struct NetAddress {

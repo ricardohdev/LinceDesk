@@ -64,8 +64,10 @@ bool getClipboardText(std::wstring& out);
 bool setClipboardText(const std::wstring& text);
 bool pickFileDialog(HWND owner, std::wstring& path);
 enum class FirewallScope { PrivateLan, AnyLan, Anywhere };
-// Allows inbound TCP on port for this executable only (UAC prompt).
-bool ensureFirewallRule(uint16_t port, FirewallScope scope, std::wstring& message);
+// Allows inbound TCP on port for this executable only (UAC prompt). With serviceExe the rule is the service's own,
+// for that program on any port.
+bool ensureFirewallRule(uint16_t port, FirewallScope scope, std::wstring& message, const std::wstring& serviceExe = L"");
+constexpr const wchar_t* kServiceFirewallRule = L"LinceDesk-Servico";
 void enableDpiAwareness();
 void applyTitleBar(HWND hwnd); // dark caption in the brand color (Windows 11; just dark on Windows 10)
 UINT getWindowDpi(HWND hwnd);

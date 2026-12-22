@@ -162,8 +162,9 @@ bool pickFileDialog(HWND owner, std::wstring& path) {
     return true;
 }
 
-bool ensureFirewallRule(uint16_t port, FirewallScope scope, std::wstring& message) {
-    std::wstring rule = L"LinceDesk-TCP-" + std::to_wstring(port);
+bool ensureFirewallRule(uint16_t port, FirewallScope scope, std::wstring& message, const std::wstring& serviceExe) {
+    const bool svc = !serviceExe.empty();
+    std::wstring rule = svc ? kServiceFirewallRule : L"LinceDesk-TCP-" + std::to_wstring(port);
     wchar_t sys[MAX_PATH] = {};
     GetSystemDirectoryW(sys, MAX_PATH);
     const std::wstring netsh = L"\"" + std::wstring(sys) + L"\\netsh.exe\"";
@@ -172,8 +173,8 @@ bool ensureFirewallRule(uint16_t port, FirewallScope scope, std::wstring& messag
                                                                : L" profile=any remoteip=any";
     std::wstring inner = netsh + L" advfirewall firewall delete rule name=" + rule +
                          L" >nul 2>&1 & " + netsh + L" advfirewall firewall add rule name=" + rule +
-                         L" dir=in action=allow protocol=TCP localport=" + std::to_wstring(port) +
-                         L" program=\"" + getExePath() + L"\"" + limits + L" enable=yes";
+                         L" dir=in action=allow protocol=TCP" + (svc ? L"" : L" localport=" + std::to_wstring(port)) +
+                         L" program=\"" + (svc ? serviceExe : getExePath()) + L"\"" + limits + L" enable=yes";
     DWORD ec = 1;
     if (!runElevatedAndWait(L"cmd.exe", L"/c \"" + inner + L"\"", ec)) {
         message = L"Operação cancelada ou sem permissão de administrador.";

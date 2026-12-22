@@ -1,4 +1,5 @@
 #include "input.h"
+#include "desktop.h"
 #include "protocol.h"
 #include <algorithm>
 #include <cstdlib>
@@ -98,18 +99,19 @@ bool sendSas() {
     DWORD policy = 0, size = sizeof(policy); // bit 0: services, bit 1: UIAccess programs
     RegGetValueW(HKEY_LOCAL_MACHINE, L"SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Policies\\System",
                  L"SoftwareSASGeneration", RRF_RT_REG_DWORD, nullptr, &policy, &size);
-    if (!(policy & 2)) return false;
+    const bool agent = desktop::following(); // SYSTEM: counts as a service
+    if (!(policy & (agent ? 1 : 2))) return false;
     HANDLE token = nullptr;
     DWORD uiAccess = 0, got = 0;
     if (OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &token)) {
         GetTokenInformation(token, TokenUIAccess, &uiAccess, sizeof(uiAccess), &got);
         CloseHandle(token);
     }
-    if (!uiAccess) return false;
+    if (!uiAccess && !agent) return false;
     HMODULE mod = LoadLibraryExW(L"sas.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
     if (!mod) return false;
     auto fn = reinterpret_cast<SendSASFn>(reinterpret_cast<void*>(GetProcAddress(mod, "SendSAS")));
-    if (fn) fn(TRUE);
+    if (fn) fn(agent ? FALSE : TRUE);
     FreeLibrary(mod);
     return fn != nullptr;
 }

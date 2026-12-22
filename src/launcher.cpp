@@ -107,6 +107,7 @@ bool LauncherWindow::create() {
     if (monitors_.empty()) monitors_ = enumerateMonitors();
     if (monitorConfig_ >= int(monitors_.size())) monitorConfig_ = 0;
     refreshAddresses();
+    service_ = service::state();
 
     HDC sdc = GetDC(nullptr);
     int sysDpi = sdc ? GetDeviceCaps(sdc, LOGPIXELSX) : 96;
@@ -176,7 +177,11 @@ bool LauncherWindow::create() {
     ShowWindow(hwnd_, SW_SHOW);
     theme::applyTitleBar(hwnd_);
     UpdateWindow(hwnd_);
-    if (cfg_.autoStartServer) startAutoServer();
+    if (serviceOn()) {
+        addLog(1, L"O serviço do LinceDesk está ativo neste PC.", true);
+        if (!service::installedMatches(getExePath()))
+            addLog(2, L"O serviço usa outra versão do LinceDesk. Clique em Aplicar ao serviço para atualizar.", true);
+    } else if (cfg_.autoStartServer) startAutoServer();
     return true;
 }
 
@@ -335,7 +340,7 @@ void LauncherWindow::updateTrayTip() {
         if (server_.hasClient()) swprintf(tip, 128, L"LinceDesk — cliente conectado (%ls)", server_.clientName().c_str());
         else swprintf(tip, 128, L"LinceDesk — servidor ativo (porta %d)", cfg_.port);
     } else {
-        swprintf(tip, 128, L"LinceDesk — servidor parado");
+        swprintf(tip, 128, serviceOn() ? L"LinceDesk — serviço ativo" : L"LinceDesk — servidor parado");
     }
     tray_.uFlags = NIF_TIP;
     lstrcpynW(tray_.szTip, tip, 128);
@@ -399,7 +404,57 @@ void LauncherWindow::failSafeUnblock() {
     InvalidateRect(hwnd_, nullptr, FALSE);
 }
 
+void LauncherWindow::refreshService() {
+    const service::State s = service::state();
+    if (s == service_) return;
+    service_ = s;
+    updateTrayTip();
+    InvalidateRect(hwnd_, nullptr, FALSE);
+}
+
+// Installs the service or updates it with this program and these settings (UAC prompt).
+bool LauncherWindow::applyService() {
+    const int port = _wtoi(editText(edits_[EDIT_HOST_PORT - EDIT_HOST_PORT]).c_str());
+    if (port < 1024 || port > 65535) {
+        addLog(3, L"Porta inválida. Use um valor entre 1024 e 65535.", true);
+        return false;
+    }
+    cfg_.port = port;
+    cfg_.save();
+    const bool wasRunning = server_.isRunning();
+    if (wasRunning) stopHost(); // the service needs the port
+    SetCursor(LoadCursorW(nullptr, IDC_WAIT));
+    std::wstring msg;
+    const bool ok = service::install(getExePath(), cfg_, msg);
+    addLog(ok ? 1 : 3, msg, true);
+    refreshService();
+    if (!ok && wasRunning && !serviceOn()) startHost();
+    return ok;
+}
+
+void LauncherWindow::toggleService() {
+    if (service_ == service::State::NotInstalled) {
+        const int r = MessageBoxW(hwnd_,
+            L"Ativar o serviço do LinceDesk neste PC?\n\n"
+            L"Quem tiver a senha poderá ver e controlar este computador a qualquer momento em que ele estiver ligado, "
+            L"inclusive na tela de login e nos avisos de administrador, mesmo sem ninguém usando o PC.\n\n"
+            L"O serviço inicia junto com o Windows e pode ser desativado neste mesmo menu. "
+            L"O Windows vai pedir permissão de administrador.",
+            L"LinceDesk — serviço do Windows", MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2 | MB_SETFOREGROUND);
+        if (r == IDYES) applyService();
+        return;
+    }
+    if (service_ == service::State::Stopped) { applyService(); return; }
+    SetCursor(LoadCursorW(nullptr, IDC_WAIT));
+    std::wstring msg;
+    const bool ok = service::remove(getExePath(), msg);
+    addLog(ok ? 1 : 3, msg, true);
+    refreshService();
+    if (ok && cfg_.autoStartServer) startAutoServer();
+}
+
 void LauncherWindow::startHost() {
+    if (serviceOn()) return; // the agent already owns the port
     std::wstring ps = editText(edits_[EDIT_HOST_PORT - EDIT_HOST_PORT]);
     int port = _wtoi(ps.c_str());
     if (port < 1024 || port > 65535) {
@@ -445,7 +500,14 @@ void LauncherWindow::stopHost() {
 }
 
 void LauncherWindow::regeneratePassword() {
+    const std::string old = cfg_.hostPassword;
     cfg_.hostPassword = generatePassword(12);
+    if (serviceOn() && !applyService()) { // never show a password that the service does not accept
+        cfg_.hostPassword = old;
+        cfg_.save();
+        addLog(2, L"A senha não mudou.", true);
+        return;
+    }
     server_.setPassword(cfg_.hostPassword);
     cfg_.save();
     suppressEditEvents_ = true;
@@ -579,7 +641,7 @@ void LauncherWindow::freeFirewall() {
     if (cmd < 1) return;
     const FirewallScope scope = cmd == 1 ? FirewallScope::PrivateLan : (cmd == 2 ? FirewallScope::AnyLan : FirewallScope::Anywhere);
     std::wstring msg;
-    bool ok = ensureFirewallRule(uint16_t(cfg_.port), scope, msg);
+    bool ok = ensureFirewallRule(uint16_t(cfg_.port), scope, msg, serviceOn() ? service::installedExe() : L"");
     addLog(ok ? 1 : 2, msg, true);
     InvalidateRect(hwnd_, nullptr, FALSE);
 }
@@ -760,7 +822,10 @@ void LauncherWindow::showTrayMenu() {
     HMENU m = CreatePopupMenu();
     AppendMenuW(m, MF_STRING, 1, L"Abrir LinceDesk");
     AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
-    AppendMenuW(m, MF_STRING, 2, server_.isRunning() ? L"Parar servidor" : L"Iniciar servidor");
+    refreshService();
+    if (serviceOn()) AppendMenuW(m, MF_STRING, 8, L"Aplicar opções ao serviço");
+    else AppendMenuW(m, MF_STRING, 2, server_.isRunning() ? L"Parar servidor" : L"Iniciar servidor");
+    AppendMenuW(m, MF_STRING | (serviceOn() ? MF_CHECKED : 0), 7, L"Acesso também na tela de login e avisos do Windows (serviço)");
     AppendMenuW(m, MF_STRING | (cfg_.keepAwake ? MF_CHECKED : 0), 4, L"Manter este PC acordado com o servidor ativo");
     AppendMenuW(m, MF_STRING | (cfg_.gpuEncode ? MF_CHECKED : 0), 5, L"Usar a placa de vídeo para transmitir (menos CPU)");
     AppendMenuW(m, MF_STRING | (cfg_.nativeResolution ? MF_CHECKED : 0), 6, L"Transmitir na resolução nativa (telas acima de 1080p)");
@@ -780,6 +845,8 @@ void LauncherWindow::showTrayMenu() {
     else if (cmd == 4) toggleKeepAwake();
     else if (cmd == 5) toggleGpuEncode();
     else if (cmd == 6) toggleNativeResolution();
+    else if (cmd == 7) toggleService();
+    else if (cmd == 8) applyService();
 }
 
 void LauncherWindow::handleTray(WPARAM, LPARAM lParam) {
@@ -1055,8 +1122,8 @@ void LauncherWindow::paintSidebar(Graphics& g, float, float H) {
     bool running = server_.isRunning();
     bool connected = server_.hasClient();
     float sy = 228.0f;
-    fillCircle(g, 30.0f, sy, 3.5f, col(running ? (connected ? kPrimary : kSuccess) : 0x4B5F7A));
-    std::wstring st = !running ? L"Servidor parado" : (connected ? (L"Cliente conectado") : (L"Servidor ativo  •  porta " + std::to_wstring(cfg_.port)));
+    fillCircle(g, 30.0f, sy, 3.5f, col(running ? (connected ? kPrimary : kSuccess) : (serviceOn() ? kSuccess : 0x4B5F7A)));
+    std::wstring st = !running ? (serviceOn() ? L"Serviço ativo" : L"Servidor parado") : (connected ? (L"Cliente conectado") : (L"Servidor ativo  •  porta " + std::to_wstring(cfg_.port)));
     drawText(g, st, RectF(40, sy - 9, 174, 18), 11.0f, col(running ? kTextDim : kTextMute), F_REG, 0, 0, true);
 
     // Update button (official GitHub releases)
@@ -1118,7 +1185,12 @@ void LauncherWindow::paintHost(Graphics& g, float, float H) {
     uint32_t dotColor = 0x4B5F7A;
     std::wstring statusText, detailText, thirdText;
     int detailLevel = 0;
-    if (!running) {
+    if (serviceOn()) {
+        statusText = L"Serviço do Windows ativo";
+        dotColor = kSuccess;
+        detailText = L"Este PC aceita conexões também na tela de login e nos avisos.";
+        thirdText = L"Mudou a porta ou alguma opção? Aplique ao serviço.";
+    } else if (!running) {
         statusText = L"Servidor parado";
         if (!hostError_.empty() && now < hostErrorUntil_) { detailText = hostError_; detailLevel = 3; }
         else detailText = L"Inicie o servidor para permitir conexões de outros computadores.";
@@ -1150,7 +1222,9 @@ void LauncherWindow::paintHost(Graphics& g, float, float H) {
         drawText(g, thirdText, RectF(kLeftX + 18, kCardBY + 88, kLeftW - 36, 18), 11.5f,
                  col(detailLevel == 4 ? kPrimaryText : kTextMute), detailLevel == 4 ? F_BOLD : F_REG, 0, 0, true);
     }
-    if (!running) {
+    if (serviceOn()) {
+        drawPrimaryButton(g, kLeftX + 18, kCardBY + 124, 156, 36, L"Aplicar ao serviço", hover_ == H_HOST_START, true, 13.0f);
+    } else if (!running) {
         drawPrimaryButton(g, kLeftX + 18, kCardBY + 124, 156, 36, L"Iniciar servidor", hover_ == H_HOST_START, true, 13.0f);
     } else {
         drawButton(g, kLeftX + 18, kCardBY + 124, 156, 36, L"Parar servidor", hover_ == H_HOST_START, true, 1, 12.5f);
@@ -1167,7 +1241,7 @@ void LauncherWindow::paintHost(Graphics& g, float, float H) {
     {
         const wchar_t* tips[3] = {
             L"Seu aplicativo roda neste PC, na sessão física. O LinceDesk apenas espelha a tela e envia mouse/teclado — não existe sessão RDP.",
-            L"Deixe este PC desbloqueado e o LinceDesk aberto; ele pode ficar minimizado na bandeja do sistema.",
+            L"Deixe este PC desbloqueado e o LinceDesk aberto na bandeja, ou ative o serviço no menu da bandeja para acessar também a tela de login.",
             L"Se o aviso de sessão RDP aparecer no topo, feche o mstsc e abra o LinceDesk diretamente neste computador."
         };
         float ty = kCardFY + 38.0f;
@@ -1458,7 +1532,8 @@ LRESULT LauncherWindow::proc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) 
                 case H_NAV_HOST: setPage(0); break;
                 case H_NAV_CLIENT: setPage(1); break;
                 case H_HOST_START:
-                    if (server_.isRunning()) stopHost(); else startHost();
+                    if (serviceOn()) applyService();
+                    else if (server_.isRunning()) stopHost(); else startHost();
                     break;
                 case H_HOST_DISCONNECT:
                     if (server_.hasClient()) server_.disconnectActive(L"Sessão encerrada pelo computador.");
@@ -1493,7 +1568,7 @@ LRESULT LauncherWindow::proc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) 
         case WM_TIMER: {
             if (wParam != 1) break;
             ++tickCount_;
-            if (tickCount_ % 16 == 0) refreshAddresses();
+            if (tickCount_ % 16 == 0) { refreshAddresses(); refreshService(); }
             if (page_ == 0 && IsWindowVisible(hwnd_) && !IsIconic(hwnd_)) {
                 RECT r{ int(kLeftX * scale_) - 2, int(kCardBY * scale_) - 2, int((kLeftX + kLeftW) * scale_) + 2, int((kCardBY + kCardBH) * scale_) + 2 };
                 InvalidateRect(hwnd_, &r, FALSE);

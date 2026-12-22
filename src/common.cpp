@@ -42,7 +42,11 @@ std::wstring getExeDir() {
     return pos == std::wstring::npos ? L"." : p.substr(0, pos);
 }
 
+static std::wstring g_serviceDir;
+void setServiceDataDir(const std::wstring& dir) { g_serviceDir = dir; }
+
 std::wstring getAppDataDir() {
+    if (!g_serviceDir.empty()) return g_serviceDir;
     wchar_t* p = nullptr;
     std::wstring dir;
     if (SUCCEEDED(SHGetKnownFolderPath(FOLDERID_RoamingAppData, 0, nullptr, &p)) && p) {
@@ -57,10 +61,10 @@ std::wstring getAppDataDir() {
     return dir;
 }
 
-std::wstring getReceivedDir() {
+std::wstring getReceivedDir(HANDLE userToken) {
     wchar_t* p = nullptr;
     std::wstring dir;
-    if (SUCCEEDED(SHGetKnownFolderPath(FOLDERID_Downloads, 0, nullptr, &p)) && p) {
+    if (SUCCEEDED(SHGetKnownFolderPath(FOLDERID_Downloads, 0, userToken, &p)) && p) {
         dir = std::wstring(p) + L"\\LinceDesk";
         CoTaskMemFree(p);
     } else {
@@ -73,6 +77,19 @@ std::wstring getReceivedDir() {
 }
 
 void appendLogFile(const std::wstring& line) {
+    // The service agent logs with its own identity even while it acts for the user.
+    struct SelfScope {
+        HANDLE token = nullptr;
+        SelfScope() {
+            if (!OpenThreadToken(GetCurrentThread(), TOKEN_IMPERSONATE, TRUE, &token)) token = nullptr;
+            else RevertToSelf();
+        }
+        ~SelfScope() {
+            if (!token) return;
+            if (!SetThreadToken(nullptr, token)) TerminateProcess(GetCurrentProcess(), 1);
+            CloseHandle(token);
+        }
+    } self;
     std::wstring path = getAppDataDir() + L"\\lince.log";
     WIN32_FILE_ATTRIBUTE_DATA fad{};
     if (GetFileAttributesExW(path.c_str(), GetFileExInfoStandard, &fad) && fad.nFileSizeLow > 4u * 1024u * 1024u) {
@@ -178,7 +195,8 @@ std::string protectSecret(const std::string& plain) {
     DATA_BLOB in{ DWORD(plain.size()), reinterpret_cast<BYTE*>(const_cast<char*>(plain.data())) };
     DATA_BLOB ent{ DWORD(strlen(kDpapiEntropy)), reinterpret_cast<BYTE*>(const_cast<char*>(kDpapiEntropy)) };
     DATA_BLOB out{};
-    if (!CryptProtectData(&in, L"LinceDesk", &ent, nullptr, nullptr, CRYPTPROTECT_UI_FORBIDDEN, &out)) return {};
+    const DWORD flags = CRYPTPROTECT_UI_FORBIDDEN | (g_serviceDir.empty() ? 0 : CRYPTPROTECT_LOCAL_MACHINE);
+    if (!CryptProtectData(&in, L"LinceDesk", &ent, nullptr, nullptr, flags, &out)) return {};
     DWORD chars = 0;
     CryptBinaryToStringA(out.pbData, out.cbData, CRYPT_STRING_BASE64 | CRYPT_STRING_NOCRLF, nullptr, &chars);
     std::string b64(chars, '\0');
@@ -268,6 +286,38 @@ void Config::save() const {
     f << "lastPort=" << lastPort << "\r\n";
     f << "hostPassEnc=" << protectSecret(hostPassword) << "\r\n";
     f << "clientPassEnc=" << (rememberClientPassword ? protectSecret(lastPassword) : std::string()) << "\r\n";
+}
+
+std::string Config::toServiceText() const {
+    std::ostringstream o;
+    o << "port=" << port << "\nfps=" << fps << "\nmonitor=" << monitor << "\nrequireApproval=" << requireApproval
+      << "\nclipboardSync=" << clipboardSync << "\nkeepAwake=" << keepAwake << "\ngpuEncode=" << gpuEncode
+      << "\nnativeResolution=" << nativeResolution << "\npassword=" << hostPassword << "\nend\n";
+    return o.str();
+}
+
+bool Config::fromServiceText(const std::string& text) {
+    std::istringstream in(text);
+    std::string line;
+    bool complete = false;
+    while (std::getline(in, line)) {
+        if (line == "end") { complete = true; break; }
+        const size_t eq = line.find('=');
+        if (eq == std::string::npos) return false;
+        const std::string k = line.substr(0, eq), v = line.substr(eq + 1);
+        if (k == "password") { hostPassword = v; continue; }
+        int n = 0;
+        try { n = std::stoi(v); } catch (...) { return false; }
+        if (k == "port") port = n;
+        else if (k == "fps") fps = n;
+        else if (k == "monitor") monitor = n;
+        else if (k == "requireApproval") requireApproval = n != 0;
+        else if (k == "clipboardSync") clipboardSync = n != 0;
+        else if (k == "keepAwake") keepAwake = n != 0;
+        else if (k == "gpuEncode") gpuEncode = n != 0;
+        else if (k == "nativeResolution") nativeResolution = n != 0;
+    }
+    return complete && port >= 1024 && port <= 65535 && hostPassword.size() >= 6;
 }
 
 std::vector<NetAddress> getLocalIPv4Addresses() {
@@ -375,5 +425,5 @@ bool restartAsAdmin() {
 }
 
 std::wstring exeVersionString() {
-    return L"1.0.0-beta7";
+    return L"1.0.0-beta8";
 }

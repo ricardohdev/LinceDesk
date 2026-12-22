@@ -54,6 +54,19 @@ Dicas:
 - **Gerar nova** troca a senha na hora, sem reiniciar o servidor.
 - Na janela remota: `F11` alterna tela cheia, **Enviar** (ou arrastar arquivos) transfere arquivos.
 
+## Serviço do Windows (opcional)
+
+Sem o serviço, o LinceDesk só mostra a área de trabalho do usuário: a imagem para na tela de login e nos avisos de administrador (UAC). Para acessar o PC também nesses momentos, clique com o botão direito no ícone da bandeja e marque **Acesso também na tela de login e avisos do Windows (serviço)**. O Windows pede permissão de administrador.
+
+- O serviço inicia junto com o Windows, antes do login. **Quem tiver a senha acessa o PC a qualquer momento em que ele estiver ligado.**
+- As opções (porta, senha, tela, fps etc.) são copiadas para o serviço ao ativá-lo. Depois de mudar alguma, clique em **Aplicar ao serviço**. **Gerar nova** já aplica a senha nova.
+- Ao trocar o `LinceDesk.exe` por uma versão nova, clique em **Aplicar ao serviço** para atualizá-lo também.
+- Enquanto alguém está conectado, um ícone do LinceDesk aparece na bandeja com o nome do cliente.
+- Arquivos recebidos vão para `Downloads\LinceDesk` do usuário logado; sem ninguém logado, são recusados.
+- A regra de firewall criada vale para redes privadas. Para outras, use **Liberar firewall** com o serviço ativo.
+- Com o serviço ativo ainda não funcionam: enviar arquivos a partir do PC acessado, bloquear mouse e teclado locais e encerrar a sessão pela janela.
+- Para remover, desmarque a mesma opção: serviço, arquivos e regra de firewall são apagados.
+
 ## Atualizações
 
 As atualizações são **manuais**: baixe o novo `LinceDesk.exe` na página de releases (<https://github.com/ricardohdev/LinceDesk/releases>), confira o SHA-256 publicado (`LinceDesk.exe.sha256`), feche o LinceDesk, substitua o executável e abra novamente. O LinceDesk não se auto-atualiza e não faz download de executáveis.
@@ -98,6 +111,7 @@ O LinceDesk não transfere nenhuma informação para outros sistemas de rede, a 
 - Chaves AES-256 independentes por direção (`c2s-key`, `s2c-key`) e prefixos de nonce de 4 bytes.
 - Registro: `[len u32][tipo u16][flags u16][ciphertext][tag 16]`; nonce = prefixo(4) || sequência(8) e AAD = cabeçalho(8) || sequência(8).
 - Senha do host e senha de cliente opcional são gravadas com DPAPI (`CryptProtectData`) em `%APPDATA%\LinceDesk\config.ini`.
+- Serviço opcional: roda como SYSTEM a partir de `Arquivos de Programas\LinceDesk`, onde só administradores gravam. A configuração e o log ficam em `data`, com leitura só para administradores e SYSTEM. A senha chega ao instalador por um pipe local restrito, e arquivos recebidos são gravados com as permissões do usuário logado.
 - Bloqueio de 30 s após 5 tentativas de senha erradas por IP.
 - Conexões sem senha válida não ocupam a sessão, têm 9 s no total para se autenticar e são limitadas a 8 por IP.
 - Na confirmação opcional, recusar é o padrão e a falta de resposta recusa após 30 s.
@@ -125,6 +139,8 @@ make test     # testes de núcleo/criptografia e integração ponta a ponta
 |---|---|
 | `src/main.cpp` | Entrada WinMain, loop de mensagens, inicialização GDI+/Winsock |
 | `src/launcher.*` | Interface do host e do cliente, bandeja |
+| `src/service.*` | Serviço do Windows: supervisor, agente na sessão da tela, instalação e remoção |
+| `src/desktop.*` | Acompanha a área de trabalho ativa (login, UAC) e age com a identidade do usuário |
 | `src/viewer.*` | Janela remota, mouse/teclado, clipboard, arquivos, tela cheia, barras em cache |
 | `src/server.*` | Servidor TCP, sessão, captura, diff por tiles, LZ4 paralelo, transferências |
 | `src/client.*` | Cliente TCP, handshake, snapshots de quadro, arquivos |
@@ -143,8 +159,8 @@ make test     # testes de núcleo/criptografia e integração ponta a ponta
 - [ ] Apresentação por Direct3D 11 (swapchain flip) no visualizador.
 - [ ] Duplicação DXGI por monitor para o modo *Todos os monitores*.
 - [ ] Repasse de regiões sujas do DXGI (`GetFrameDirtyRects`) para evitar recalcular hash de toda a tela.
-- [ ] Captura da tela de bloqueio/desktop seguro (UAC) não é suportada; o host precisa estar desbloqueado.
-- [ ] `Ctrl+Alt+Del` só é aceito pelo Windows vindo de um serviço ou programa com UIAccess; até lá, o LinceDesk avisa que não está disponível. Use `Ctrl+Shift+Esc` para o Gerenciador de Tarefas.
+- [ ] A tela de login e os avisos do UAC só aparecem com o serviço do Windows ativo.
+- [ ] `Ctrl+Alt+Del` só é aceito se a política *SoftwareSASGeneration* do Windows permitir serviços; o LinceDesk não altera essa política e avisa quando não está disponível. Use `Ctrl+Shift+Esc` para o Gerenciador de Tarefas.
 - [ ] Sessão única por host, apenas IPv4/LAN (sem NAT traversal), sem áudio/chat/pastas.
 
 ## Licença

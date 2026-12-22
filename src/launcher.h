@@ -5,6 +5,7 @@
 #include "events.h"
 #include "ui_theme.h"
 #include "common.h"
+#include "service.h"
 #include <deque>
 #include <memory>
 #include <string>
@@ -95,6 +96,11 @@ private:
     void toggleGpuEncode();
     void toggleNativeResolution();
     void freeFirewall();
+    // Windows service: while it runs, its agent is the server and this window only edits the settings.
+    bool serviceOn() const { return service_ == service::State::Running; }
+    void refreshService();
+    bool applyService();
+    void toggleService();
     void elevate();
     void doConnect();
     void finishConnect(ConnectResult* res);
@@ -114,6 +120,7 @@ private:
     HWND hwnd_ = nullptr;
     Config cfg_;
     Server server_;
+    service::State service_ = service::State::NotInstalled;
     bool rdpWarning_ = false;
     float scale_ = 1.0f;
     int page_ = 0;

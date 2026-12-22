@@ -21,12 +21,12 @@ windres -I. src\app.rc -O coff -o build\app.res.o || exit /b 1
 
 echo [2/3] Compilando C++...
 set CXXFLAGS=-std=c++20 -O2 -Wall -Wextra -Wno-unused-parameter -Wno-missing-field-initializers -DUNICODE -D_UNICODE -DWIN32_LEAN_AND_MEAN -DNOMINMAX
-for %%F in (main launcher viewer videoview ui_theme common crypto codec net capture input server client scaler h264) do (
+for %%F in (main service desktop launcher viewer videoview ui_theme common crypto codec net capture input server client scaler h264) do (
   g++ %CXXFLAGS% -c src\%%F.cpp -o build\%%F.o || exit /b 1
 )
 
 echo [3/3] Linkando...
-g++ build\main.o build\launcher.o build\viewer.o build\videoview.o build\ui_theme.o build\common.o build\crypto.o build\codec.o build\net.o build\capture.o build\input.o build\server.o build\client.o build\scaler.o build\h264.o build\app.res.o -o dist\LinceDesk.exe -mwindows -municode -static -static-libgcc -static-libstdc++ -s -lws2_32 -lbcrypt -liphlpapi -lshlwapi -lole32 -luuid -lshell32 -ladvapi32 -luser32 -lgdi32 -lwtsapi32 -lcrypt32 -lcomctl32 -lcomdlg32 -lgdiplus -lwinmm -ld3d11 -ldxgi -lmfplat -lmfuuid -loleaut32 || exit /b 1
+g++ build\main.o build\service.o build\desktop.o build\launcher.o build\viewer.o build\videoview.o build\ui_theme.o build\common.o build\crypto.o build\codec.o build\net.o build\capture.o build\input.o build\server.o build\client.o build\scaler.o build\h264.o build\app.res.o -o dist\LinceDesk.exe -mwindows -municode -static -static-libgcc -static-libstdc++ -s -lws2_32 -lbcrypt -liphlpapi -lshlwapi -lole32 -luuid -lshell32 -ladvapi32 -luser32 -lgdi32 -lwtsapi32 -lcrypt32 -lcomctl32 -lcomdlg32 -lgdiplus -lwinmm -ld3d11 -ldxgi -lmfplat -lmfuuid -loleaut32 || exit /b 1
 
 echo.
 echo OK: dist\LinceDesk.exe

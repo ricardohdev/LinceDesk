@@ -3,6 +3,7 @@
 #include "viewer.h"
 #include "ui_theme.h"
 #include "common.h"
+#include "service.h"
 #include <commctrl.h>
 #include <memory>
 
@@ -27,6 +28,12 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int) {
     disablePowerThrottling();
     theme::enableDpiAwareness();
     net::init();
+
+    int exitCode = 0;
+    if (service::runCommandLine(exitCode)) {
+        net::cleanup();
+        return exitCode;
+    }
 
     INITCOMMONCONTROLSEX icc{ sizeof(icc), ICC_STANDARD_CLASSES | ICC_WIN95_CLASSES };
     InitCommonControlsEx(&icc);

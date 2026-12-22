@@ -8,8 +8,10 @@
 #include "scaler.h"
 #include "filelane.h"
 #include "workpool.h"
+#include "desktop.h"
 #include <algorithm>
 #include <deque>
+#include <optional>
 #include <unordered_map>
 #include <cstdio>
 #include <cstring>
@@ -284,6 +286,7 @@ private:
                 uint16_t nx = 0, ny = 0;
                 if (!r.u8(action) || !r.u8(button) || !r.i32(data) || !r.u16(nx) || !r.u16(ny)) return false;
                 RECT tr = currentTargetRect();
+                desktop::sync();
                 input::injectMouse(action, button, data, nx, ny, tr);
                 lastNx_ = nx; lastNy_ = ny; haveLastPos_ = true;
                 if (action == proto::MOUSE_DOWN) {
@@ -298,6 +301,7 @@ private:
                 uint32_t flags = 0;
                 if (!r.u16(vk) || !r.u16(scan) || !r.u32(flags)) return false;
                 bool down = (flags & proto::KEY_DOWN) != 0;
+                desktop::sync();
                 if (!input::injectKey(vk, scan, flags)) {
                     // Retry once using MapVirtualKey when the client did not supply a scan code.
                     if (vk != 0) {
@@ -391,11 +395,18 @@ private:
         net::ByteReader r(payload);
         uint32_t id = 0;
         bool ok = r.u32(id);
+        std::optional<desktop::UserScope> user; // chunks go to a file that is already open
+        if (type != proto::MSG_FILE_CHUNK) user.emplace();
         if (type == proto::MSG_FILE_OFFER) {
             uint64_t size = 0;
             std::string nameUtf8;
             ok = ok && r.u64(size) && r.str(nameUtf8, 1024);
-            if (ok) handleIncomingOffer(id, size, nameUtf8);
+            if (ok && !user->ok()) {
+                sendFileAccept(id, 1);
+                log(2, L"Arquivo recusado: ninguém fez login neste computador.");
+            } else if (ok) {
+                handleIncomingOffer(id, size, nameUtf8, user->token());
+            }
         } else if (type == proto::MSG_FILE_CHUNK) {
             uint32_t len = 0;
             ok = ok && r.u32(len) && r.remaining() >= len;
@@ -406,7 +417,7 @@ private:
                 channel_.sendMsg(proto::MSG_FILE_ACK, w.vec());
             }
         } else if (ok) {
-            handleIncomingEnd(id);
+            handleIncomingEnd(id, user->ok());
         }
         if (!ok) ::shutdown(sock_, SD_BOTH); // malformed message: ends the session
     }
@@ -420,6 +431,7 @@ private:
     }
 
     void releaseInputs() {
+        desktop::sync();
         RECT tr = currentTargetRect();
         if (pressedButtons_ && haveLastPos_) {
             for (int b = 0; b < 8; ++b) {
@@ -433,10 +445,10 @@ private:
         pressedKeys_.clear();
     }
 
-    void handleIncomingOffer(uint32_t id, uint64_t size, const std::string& nameUtf8) {
+    void handleIncomingOffer(uint32_t id, uint64_t size, const std::string& nameUtf8, HANDLE userToken) {
         if (size > (1ull << 42) || incoming_.count(id)) { sendFileAccept(id, 1); return; }
         std::wstring name = sanitizeFileName(wide(nameUtf8));
-        std::wstring dir = getReceivedDir();
+        std::wstring dir = getReceivedDir(userToken);
         std::wstring finalPath = makeUniquePath(dir, name);
         std::wstring partPath = finalPath + L".part";
         HANDLE h = CreateFileW(partPath.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
@@ -494,17 +506,18 @@ private:
         }
     }
 
-    void handleIncomingEnd(uint32_t id) {
+    // haveUser is false when the user logged off meanwhile: the service agent then leaves the .part file alone.
+    void handleIncomingEnd(uint32_t id, bool haveUser) {
         auto it = incoming_.find(id);
         if (it == incoming_.end()) return;
         IncomingFileState st = it->second;
         incoming_.erase(it);
         if (st.file != INVALID_HANDLE_VALUE) { CloseHandle(st.file); st.file = INVALID_HANDLE_VALUE; }
-        bool ok = !st.error && st.received == st.size;
+        bool ok = haveUser && !st.error && st.received == st.size;
         if (ok) {
             if (!MoveFileExW(st.partPath.c_str(), st.finalPath.c_str(), 0)) ok = false;
         }
-        if (!ok) {
+        if (!ok && haveUser) {
             DeleteFileW(st.partPath.c_str());
         }
         ServerEvent ev;
@@ -521,11 +534,14 @@ private:
     }
 
     void cleanupTransfers() {
-        for (auto& kv : incoming_) {
-            if (kv.second.file != INVALID_HANDLE_VALUE) CloseHandle(kv.second.file);
-            DeleteFileW(kv.second.partPath.c_str());
+        if (!incoming_.empty()) {
+            desktop::UserScope user;
+            for (auto& kv : incoming_) {
+                if (kv.second.file != INVALID_HANDLE_VALUE) CloseHandle(kv.second.file);
+                if (user.ok()) DeleteFileW(kv.second.partPath.c_str());
+            }
+            incoming_.clear();
         }
-        incoming_.clear();
         std::lock_guard<std::mutex> lk(outMx_);
         for (auto& job : outQueue_) {
             if (job->file != INVALID_HANDLE_VALUE) { CloseHandle(job->file); job->file = INVALID_HANDLE_VALUE; }
@@ -655,7 +671,7 @@ private:
         const int TS = proto::kTileSize;
         int appliedTarget = -2;
         uint32_t appliedGen = 0;
-        uint64_t lastMonitorCheck = net::nowMs(), lastCursorCheck = 0;
+        uint64_t lastMonitorCheck = net::nowMs(), lastCursorCheck = 0, lastDesktopCheck = 0;
         int tileCols = 0, tileRows = 0;
         std::vector<uint64_t> prevHash;
         std::vector<int> dirty;
@@ -881,6 +897,13 @@ private:
         while (alive_) {
             uint64_t nowMsVal = net::nowMs();
             uint64_t nowUs = net::nowUs();
+            if (nowMsVal - lastDesktopCheck >= 30) {
+                lastDesktopCheck = nowMsVal;
+                if (desktop::sync()) { // login screen or UAC prompt came up or went away: capture belongs to one desktop
+                    appliedTarget = -2;
+                    haveCursor_ = false;
+                }
+            }
             if (nowMsVal - lastMonitorCheck >= 1000) {
                 lastMonitorCheck = nowMsVal;
                 checkMonitors();
@@ -1541,7 +1564,17 @@ void Server::handleConnection(SOCKET sock, sockaddr_in addr) {
     slotGuard.held = true;
 
     if (requireApproval_.load()) {
-        if (!askApproval(wide(clientName), wide(ip))) {
+        bool allowed = false;
+        if (desktop::following()) {
+            // Windows and desktop switching do not mix on one thread, and this one goes on to inject input.
+            std::thread([&] {
+                desktop::sync();
+                allowed = askApproval(wide(clientName), wide(ip));
+            }).join();
+        } else {
+            allowed = askApproval(wide(clientName), wide(ip));
+        }
+        if (!allowed) {
             std::string refusal = "Conexão recusada pelo computador remoto.";
             ch.sendMsg(proto::MSG_DISCONNECT, reinterpret_cast<const uint8_t*>(refusal.data()), uint32_t(refusal.size()));
             log(2, L"Conexão de \"" + wide(clientName) + L"\" (" + wide(ip) + L") recusada pelo usuário.");
