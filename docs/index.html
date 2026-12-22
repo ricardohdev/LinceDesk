@@ -4,16 +4,21 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <meta name="google-site-verification" content="9as_p7QXWeqFyR6DbvR5S4wGsXT27A7WjWMjEZF6asE">
-<title>LinceDesk: acesso remoto rápido para rede local, em C++ para Windows</title>
-<meta name="description" content="LinceDesk é um programa gratuito e de código aberto de acesso remoto para Windows em rede local: vídeo H.264 de baixa latência, criptografia AES-256-GCM, sem nuvem, sem conta e sem sessão RDP.">
+<title>LinceDesk: acesso remoto nítido e rápido para a rede local</title>
+<meta name="description" content="Programa gratuito e de código aberto para controlar outro PC Windows da mesma rede. Imagem sem perda para CAD, até 60 fps, criptografia AES-256-GCM, sem nuvem, sem conta e sem sessão RDP.">
 <link rel="canonical" href="https://ricardohdev.github.io/LinceDesk/">
 <link rel="icon" type="image/png" href="icon.png">
+<link rel="preload" href="fonts/onest-latin.woff2" as="font" type="font/woff2" crossorigin>
+<meta name="theme-color" content="#4fd0d6">
 <meta property="og:type" content="website">
-<meta property="og:title" content="LinceDesk: acesso remoto rápido para rede local">
-<meta property="og:description" content="Gratuito e de código aberto. Vídeo H.264 de baixa latência, criptografia AES-256-GCM, sem nuvem e sem conta.">
+<meta property="og:title" content="LinceDesk: acesso remoto nítido e rápido para a rede local">
+<meta property="og:description" content="Gratuito e de código aberto. Imagem sem perda para CAD, até 60 fps, sem nuvem, sem conta e sem sessão RDP.">
 <meta property="og:url" content="https://ricardohdev.github.io/LinceDesk/">
-<meta property="og:image" content="https://ricardohdev.github.io/LinceDesk/icon.png">
+<meta property="og:image" content="https://ricardohdev.github.io/LinceDesk/img/compartilhar.png">
+<meta property="og:image:width" content="1200">
+<meta property="og:image:height" content="630">
 <meta property="og:locale" content="pt_BR">
+<meta name="twitter:card" content="summary_large_image">
 <script type="application/ld+json">
 {
   "@context": "https://schema.org",
@@ -22,162 +27,357 @@
   "applicationCategory": "UtilitiesApplication",
   "operatingSystem": "Windows 10, Windows 11",
   "offers": { "@type": "Offer", "price": "0", "priceCurrency": "BRL" },
-  "description": "Acesso remoto de baixa latência para rede local, em C++ nativo para Windows, sem nuvem e sem conta.",
+  "description": "Acesso remoto para rede local, em C++ nativo para Windows, com imagem sem perda para CAD, sem nuvem e sem conta.",
   "url": "https://ricardohdev.github.io/LinceDesk/",
   "downloadUrl": "https://github.com/ricardohdev/LinceDesk/releases/latest",
   "license": "https://opensource.org/licenses/MIT"
 }
 </script>
 <style>
-  :root {
-    --bg-deep: #070c16; --bg: #0b1220; --panel: #111b2e; --border: #20304b;
-    --text: #f1f5f9; --dim: #9fb0c8; --mute: #8193ab;
-    --accent: #2dd4bf; --accent2: #38bdf8; --accent-dark: #0b3b3a;
-  }
-  * { box-sizing: border-box; }
-  html { -webkit-text-size-adjust: 100%; }
-  body {
-    margin: 0; background: var(--bg-deep); color: var(--text);
-    font: 17px/1.6 "Segoe UI", system-ui, -apple-system, Roboto, sans-serif;
-  }
-  a { color: var(--accent); }
-  a:focus-visible, .btn:focus-visible { outline: 3px solid var(--accent2); outline-offset: 3px; }
-  .wrap { max-width: 1040px; margin: 0 auto; padding: 0 24px; }
+@font-face{font-family:Onest;src:url(fonts/onest-latin.woff2) format("woff2");font-weight:100 900;font-display:swap}
+:root{color-scheme:light;
+  --ink:#06262e;--soft:#3f5a62;--line:#cfdcde;--sky:#4fd0d6;--sky2:#5ab4f2;--deep:#073640;--mark:#ff5638;
+  /* cores do próprio aplicativo */
+  --app:#070c16;--panel:#111b2e;--edge:#263957;--dim:#9fb0c8;--blue:#3b9eff;--mint:#2dd4bf}
+*{box-sizing:border-box;min-width:0}
+html{scroll-behavior:smooth;scroll-padding-top:24px;-webkit-text-size-adjust:100%}
+body{margin:0;background:#fff;color:var(--ink);font:17px/1.55 Onest,"Segoe UI",system-ui,sans-serif;overflow-x:clip}
+img,svg{display:block;max-width:100%;height:auto}
+a{color:inherit;text-underline-offset:3px}
+:focus-visible{outline:3px solid var(--mark);outline-offset:3px}
+h1,h2,h3,p,ul,ol,dl,dd,figure{margin:0;padding:0}
+h1,h2{font-weight:650;line-height:1.05;letter-spacing:-.03em;text-wrap:balance}
+h1{font-size:clamp(36px,5.2vw,68px)}
+h2{font-size:clamp(30px,3.7vw,48px)}
+h3{font-size:20px;font-weight:650;line-height:1.25;letter-spacing:-.01em}
+.band{padding:clamp(64px,8vw,120px) max(16px,calc((100vw - 1240px)/2),4vw)}
+.intro{max-width:62ch;margin-top:20px;font-size:19px;color:var(--soft)}
 
-  header.top { border-bottom: 1px solid var(--border); background: var(--bg); }
-  header.top .wrap { display: flex; align-items: center; justify-content: space-between; height: 64px; }
-  .brand { display: flex; align-items: center; gap: 10px; color: var(--text); text-decoration: none; font-weight: 700; font-size: 18px; }
-  .brand img { width: 32px; height: 32px; }
-  nav a { color: var(--dim); text-decoration: none; margin-left: 22px; font-size: 15px; }
-  nav a:hover { color: var(--text); }
+.btn{display:inline-flex;align-items:center;justify-content:center;min-height:52px;padding:0 26px;border-radius:12px;background:var(--ink);color:#fff;font-weight:600;text-decoration:none;transition:background-color .15s}
+.btn:hover{background:#0d4653}
+.btn.line{background:none;color:inherit;box-shadow:inset 0 0 0 1.5px currentColor}
+.btn.line:hover{background:rgb(255 255 255/.28)}
+.acts{display:flex;flex-wrap:wrap;gap:12px}
 
-  .hero { padding: 88px 0 72px; background: radial-gradient(900px 420px at 80% -10%, rgba(45,212,191,.14), transparent 60%), var(--bg-deep); }
-  .hero .wrap { display: grid; grid-template-columns: 1.4fr 1fr; gap: 48px; align-items: center; }
-  .eyebrow { color: var(--accent); font-weight: 600; font-size: 14px; letter-spacing: .06em; text-transform: uppercase; margin: 0 0 14px; }
-  h1 { font-size: clamp(34px, 5vw, 52px); line-height: 1.1; margin: 0 0 20px; letter-spacing: -.02em; }
-  .lead { color: var(--dim); font-size: 19px; margin: 0 0 32px; max-width: 34em; }
-  .actions { display: flex; flex-wrap: wrap; gap: 14px; }
-  .btn { display: inline-flex; align-items: center; justify-content: center; min-height: 48px; padding: 0 24px; border-radius: 10px; font-weight: 600; text-decoration: none; font-size: 16px; }
-  .btn.primary { background: var(--accent); color: #04211e; }
-  .btn.primary:hover { background: #5eead4; }
-  .btn.ghost { border: 1px solid var(--border); color: var(--text); }
-  .btn.ghost:hover { border-color: var(--accent); }
-  .note { color: var(--mute); font-size: 14px; margin: 16px 0 0; }
-  .hero-art { justify-self: center; text-align: center; }
-  .hero-art img { width: min(240px, 60vw); height: auto; filter: drop-shadow(0 24px 48px rgba(45,212,191,.25)); }
+/* abertura */
+.top{overflow:clip;background:linear-gradient(165deg,var(--sky),var(--sky2) 78%);padding:0 max(16px,calc((100vw - 1240px)/2),4vw)}
+.bar{display:flex;align-items:center;gap:28px;min-height:80px}
+.logo{display:flex;align-items:center;gap:10px;margin-right:auto;font-weight:700;font-size:20px;letter-spacing:-.02em;text-decoration:none}
+.logo img{width:36px;height:36px}
+.bar nav{display:flex;gap:4px}
+.bar nav a{display:flex;align-items:center;min-height:44px;padding:0 12px;font-weight:500;font-size:16px;text-decoration:none}
+.bar nav a:hover{text-decoration:underline}
+.pitch{display:grid;grid-template-columns:1.25fr 1fr;gap:24px clamp(32px,6vw,96px);align-items:end;padding:clamp(28px,4vw,56px) 0 clamp(32px,4vw,52px)}
+.pitch p{font-size:19px;margin-bottom:22px}
+.pitch small{display:block;margin-top:14px;font-size:15px}
 
-  section { padding: 72px 0; border-top: 1px solid var(--border); }
-  h2 { font-size: 30px; margin: 0 0 12px; letter-spacing: -.01em; }
-  .sub { color: var(--dim); margin: 0 0 36px; max-width: 40em; }
-  .grid { display: grid; grid-template-columns: repeat(3, 1fr); gap: 20px; }
-  .card { background: var(--panel); border: 1px solid var(--border); border-radius: 14px; padding: 24px; }
-  .card h3 { margin: 0 0 8px; font-size: 18px; }
-  .card p { margin: 0; color: var(--dim); font-size: 16px; }
+.stage{display:grid;grid-template-columns:minmax(0,2.55fr) minmax(0,1fr);gap:clamp(20px,3vw,44px);align-items:end;--x:60;--y:36}
+.win{background:var(--app);color:#fff;border-radius:14px 14px 0 0;overflow:hidden;box-shadow:0 30px 60px -20px rgb(6 38 46/.55),0 0 0 1px rgb(6 38 46/.5);font-size:13px;line-height:1.3}
+.tb{display:flex;align-items:center;gap:6px;padding:8px 12px 8px 18px;background:var(--panel);border-bottom:1px solid var(--edge)}
+.who{margin-right:auto;padding-left:18px;position:relative;white-space:nowrap}
+.who::before,.st b::before{content:"";position:absolute;left:0;top:5px;width:9px;height:9px;border-radius:50%;background:var(--mint)}
+.who b{display:block;font-size:15px;font-weight:600}
+.who span{color:var(--dim)}
+.tb i{font-style:normal;font-weight:600;padding:8px 12px;border-radius:8px;background:#15223a;box-shadow:inset 0 0 0 1px #243755;color:#d7e2f2;white-space:nowrap}
+.tb i.on{background:#17335a;box-shadow:inset 0 0 0 1px var(--blue);color:#cfe6ff}
+.tb i.end{background:#2c151b;box-shadow:inset 0 0 0 1px #5a2a34;color:#fecaca}
+.st{display:flex;gap:12px;padding:8px 16px;color:var(--dim);border-top:1px solid #18263d}
+.st b{position:relative;padding-left:16px;color:#7fe7d9;font-weight:600}
+.st b::before{top:4px;width:8px;height:8px}
+.st span:last-child{margin-left:auto}
+.scr{position:relative;overflow:hidden;background:#14181f;aspect-ratio:16/9;touch-action:pan-y}
+.win .scr{cursor:none}
+.scr svg{width:100%;height:100%}
+.cx,.cy{position:absolute;inset:0;pointer-events:none}
+.cx{transform:translateX(calc(var(--x)*1%))}
+.cy{transform:translateY(calc(var(--y)*1%))}
+.cx::before,.cy::before{content:"";position:absolute;background:var(--mark)}
+.cx::before{left:-1px;top:0;bottom:0;width:2px}
+.cy::before{top:-1px;left:0;right:0;height:2px}
+.host{padding-bottom:36px}
+.host p{font-size:16px;line-height:1.4;margin-bottom:20px}
+.host b{display:block;font-size:20px;letter-spacing:-.01em}
+.mon{border:9px solid #10181d;border-bottom-width:16px;border-radius:12px;background:#10181d;box-shadow:0 1px 0 #ffffff59 inset,0 18px 30px -14px rgb(6 38 46/.5)}
+.mon .scr{border-radius:3px}
+.foot{width:22%;height:34px;margin:auto;background:linear-gradient(#0a1013,#26343b)}
+.base{width:46%;height:8px;margin:auto;border-radius:6px 6px 2px 2px;background:#10181d}
 
-  ol.steps { counter-reset: s; list-style: none; padding: 0; margin: 0; display: grid; gap: 16px; }
-  ol.steps li { counter-increment: s; background: var(--panel); border: 1px solid var(--border); border-radius: 14px; padding: 20px 24px 20px 72px; position: relative; color: var(--dim); }
-  ol.steps li strong { color: var(--text); }
-  ol.steps li::before { content: counter(s); position: absolute; left: 24px; top: 18px; width: 32px; height: 32px; border-radius: 50%; background: var(--accent-dark); color: var(--accent); font-weight: 700; display: grid; place-items: center; }
-  code { background: var(--bg); border: 1px solid var(--border); border-radius: 6px; padding: 1px 6px; font-size: .92em; color: var(--text); }
+/* nitidez */
+.cmp{position:relative;margin-top:44px;aspect-ratio:16/9;max-height:640px;width:100%;overflow:hidden;border-radius:14px;background:#14181f;--c:50%}
+.cmp img{position:absolute;inset:0;width:100%;height:100%;object-fit:cover;image-rendering:pixelated}
+.cmp img+img{clip-path:inset(0 0 0 var(--c))}
+.cmp::after{content:"";position:absolute;top:0;bottom:0;left:var(--c);width:4px;margin-left:-2px;background:var(--mark);pointer-events:none}
+.cmp input{position:absolute;inset:0;width:100%;height:100%;margin:0;appearance:none;background:none;cursor:ew-resize;z-index:2;touch-action:pan-y}
+.cmp input::-webkit-slider-thumb{appearance:none;width:48px;height:48px;border-radius:50%;background:var(--mark) url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 48 48' fill='none' stroke='%2306262e' stroke-width='3.5' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M19 16l-8 8 8 8M29 16l8 8-8 8'/%3E%3C/svg%3E")}
+.cmp input::-moz-range-thumb{width:48px;height:48px;border:0;border-radius:50%;background:var(--mark)}
+.cmp:has(input:focus-visible){outline:3px solid var(--mark);outline-offset:3px}
+.cmp span{position:absolute;bottom:16px;padding:6px 12px;border-radius:8px;background:#fff;font-weight:600;font-size:15px;z-index:1;pointer-events:none}
+.cmp span:last-of-type{right:16px}.cmp span:first-of-type{left:16px}
+figcaption{margin-top:14px;font-size:15px;color:var(--soft);max-width:80ch}
+.pair{display:grid;grid-template-columns:1fr 1fr;gap:32px clamp(32px,6vw,96px);margin-top:48px}
+.pair p{margin-top:8px;color:var(--soft)}
 
-  .two { display: grid; grid-template-columns: 1fr 1fr; gap: 20px; }
-  footer { border-top: 1px solid var(--border); padding: 32px 0 48px; color: var(--mute); font-size: 14px; }
-  footer a { color: var(--dim); }
+/* conexão direta */
+.deep{background:var(--deep);color:#fff}
+.deep .intro,.deep dd{color:#bfe0e2}
+.link{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1.3fr) minmax(0,1fr);align-items:center;margin:56px 0 64px;text-align:center}
+.link svg{width:min(100%,260px);margin:auto}
+.link b{display:block;margin-top:16px;font-size:19px}
+.link small{font-size:15px;color:#bfe0e2}
+.wire{align-self:start;margin-top:clamp(12px,3vw,48px)}
+.wire p{padding:12px 0;font-weight:600}
+.wire p+p{border-top:4px solid var(--sky)}
+.facts{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:36px 32px}
+.facts dt{font-size:clamp(26px,2.7vw,36px);font-weight:650;letter-spacing:-.03em;line-height:1.1;color:var(--sky)}
+.facts dd{margin-top:10px;font-size:16px}
 
-  @media (max-width: 860px) {
-    .hero { padding: 56px 0 48px; }
-    .hero .wrap { grid-template-columns: 1fr; }
-    .hero-art { order: -1; justify-self: start; }
-    .hero-art img { width: 120px; }
-    .grid, .two { grid-template-columns: 1fr; }
-    nav a:not(:last-child) { display: none; }
-  }
-  @media (prefers-reduced-motion: no-preference) {
-    .btn { transition: background-color .15s, border-color .15s; }
-  }
+/* recursos */
+.feat{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:56px clamp(32px,6vw,96px);margin-top:56px}
+.feat h3{font-size:26px;letter-spacing:-.02em;padding-bottom:16px;border-bottom:2px solid var(--ink)}
+.feat li{list-style:none;padding:15px 0;border-bottom:1px solid var(--line);color:var(--soft)}
+.feat li b{color:var(--ink);font-weight:650}
+
+/* como usar */
+.use{background:#d8f3f4}
+.steps{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:40px 28px;margin-top:52px;list-style:none}
+.steps li{display:grid;grid-template-rows:auto 1fr;gap:22px}
+.steps p{margin-top:8px;color:var(--soft)}
+.ui{display:flex;flex-direction:column;justify-content:center;min-height:248px;padding:22px;border-radius:14px;background:var(--panel);box-shadow:inset 0 0 0 1px var(--edge),0 18px 30px -18px rgb(6 38 46/.6);color:#fff;font-size:14px;line-height:1.35}
+.ui small{font-size:13px;color:var(--dim)}
+.ui strong{display:block;font-size:26px;font-weight:600;margin:2px 0 14px;letter-spacing:.01em}
+.ui div{display:flex;gap:8px;margin-top:5px}
+.ui span{flex:1;padding:10px 12px;border-radius:8px;background:var(--app);box-shadow:inset 0 0 0 1px var(--edge)}
+.ui em{font-style:normal;font-weight:600;padding:10px 14px;border-radius:8px;background:#15223a;box-shadow:inset 0 0 0 1px #243755;white-space:nowrap}
+.ui em.go{flex:1;text-align:center;background:var(--blue);color:var(--app);box-shadow:none}
+.ui small+div+small{margin-top:12px}
+
+.ui .menu{padding:6px;border-radius:8px;background:#fff;color:#1b1b1b;list-style:none}
+.ui .menu li{display:block;padding:8px 10px;border-radius:5px}
+.ui .menu li:first-child{background:#dcebfb}
+
+/* perguntas */
+.faq{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1.7fr);gap:32px clamp(32px,6vw,96px)}
+details{border-bottom:1px solid var(--line)}
+details:first-child{border-top:1px solid var(--line)}
+summary{display:flex;justify-content:space-between;align-items:center;gap:20px;min-height:68px;padding:14px 0;font-size:19px;font-weight:600;line-height:1.3;cursor:pointer;list-style:none}
+summary::-webkit-details-marker{display:none}
+summary::after{content:"";flex:none;width:11px;height:11px;margin-right:4px;border:solid var(--ink);border-width:0 2.5px 2.5px 0;transform:rotate(45deg)}
+details[open] summary::after{transform:rotate(225deg)}
+details p{padding-bottom:18px;color:var(--soft);max-width:68ch}
+code{font:15px/1.5 "Cascadia Mono",Consolas,monospace;overflow-wrap:anywhere;color:var(--ink)}
+.cmd{display:block;padding:14px 16px;margin-bottom:22px;border-radius:10px;background:#d8f3f4}
+
+.get{background:linear-gradient(165deg,var(--sky),var(--sky2));display:grid;grid-template-columns:auto minmax(0,1fr);gap:clamp(28px,5vw,72px);align-items:center}
+.get img{width:clamp(110px,17vw,220px);filter:drop-shadow(0 22px 26px rgb(6 38 46/.35))}
+.get p{margin:18px 0 26px;font-size:19px;max-width:56ch}
+footer{display:flex;flex-wrap:wrap;gap:6px 28px;padding:28px max(16px,calc((100vw - 1240px)/2),4vw);background:var(--deep);color:#bfe0e2;font-size:15px}
+footer p{margin-right:auto;padding:10px 0}
+footer>a{padding:10px 0}
+
+@media(max-width:1000px){.tb i:not(.on,.end){display:none}.facts{grid-template-columns:1fr 1fr}}
+@media(max-width:820px){
+  .bar nav{display:none}
+  .pitch,.pair,.feat,.steps,.faq,.stage{grid-template-columns:minmax(0,1fr)}
+  .stage{gap:0}
+  .win{border-radius:12px}
+  .host{display:grid;grid-template-columns:1fr 1fr;gap:20px;align-items:center;padding:28px 0 32px}
+  .host p{margin:0}
+  .ui{min-height:0}
+}
+@media(max-width:560px){
+  .btn{width:100%}.bar .btn{width:auto;min-height:44px;padding:0 18px}
+  .st span:last-child,.tb .on{display:none}
+  .cmp{aspect-ratio:1}
+  .cmp span{font-size:14px;bottom:10px}.cmp span:first-of-type{left:10px}.cmp span:last-of-type{right:10px}
+  .link small{display:none}.link b,.wire p{font-size:15px;line-height:1.3}
+  .get{grid-template-columns:1fr}
+}
+@media(prefers-reduced-motion:reduce){html{scroll-behavior:auto}.btn{transition:none}}
 </style>
 </head>
 <body>
+<svg width="0" height="0" style="position:absolute" aria-hidden="true"><defs><pattern id="h" width="7" height="7" patternUnits="userSpaceOnUse" patternTransform="rotate(45)"><path d="M0 0V7" stroke="#c792ea" stroke-width="1.4"/></pattern><symbol id="cad" viewBox="0 0 960 540"><rect width="960" height="540" fill="#14181f"/><g fill="none" stroke-width="1.1"><g stroke="#ff6b6b" stroke-dasharray="16 4 3 4"><path d="M98 262H522M310 50V474M622 262H822"/><circle cx="310" cy="262" r="148"/><path d="M630 114H700M630 410H700"/></g><path stroke="#3d4a5a" stroke-dasharray="3 5" d="M310 72H650M310 452H650M310 170H700M310 354H700"/><path fill="url(#h)" stroke="none" d="M650 452H700V427H650ZM650 393H700V354H800V320H650ZM650 72H700V97H650ZM650 131H700V170H800V204H650Z"/><path stroke="#f4f7fa" stroke-width="1.6" d="M650 72H700V170H800V354H700V452H650Z"/><path stroke="#f4f7fa" d="M650 204H800M650 320H800M650 97H700M650 131H700M650 427H700M650 393H700"/><g stroke="#f4f7fa" stroke-width="1.6"><circle cx="310" cy="262" r="190"/><circle cx="310" cy="262" r="92"/><path d="M300 204.9V192H320V204.9A58 58 0 1 1 300 204.9"/></g><circle cx="310" cy="262" r="184" stroke="#5b6b7e"/><circle cx="446.7" cy="318.6" r="17" stroke="#4fd8e8" stroke-width="1.5"/><path stroke="#ff6b6b" d="M423.7 318.6h46M446.7 295.6v46"/><circle cx="366.6" cy="398.7" r="17" stroke="#4fd8e8" stroke-width="1.5"/><path stroke="#ff6b6b" d="M343.6 398.7h46M366.6 375.7v46"/><circle cx="253.4" cy="398.7" r="17" stroke="#4fd8e8" stroke-width="1.5"/><path stroke="#ff6b6b" d="M230.4 398.7h46M253.4 375.7v46"/><circle cx="173.3" cy="318.6" r="17" stroke="#4fd8e8" stroke-width="1.5"/><path stroke="#ff6b6b" d="M150.3 318.6h46M173.3 295.6v46"/><circle cx="173.3" cy="205.4" r="17" stroke="#4fd8e8" stroke-width="1.5"/><path stroke="#ff6b6b" d="M150.3 205.4h46M173.3 182.4v46"/><circle cx="253.4" cy="125.3" r="17" stroke="#4fd8e8" stroke-width="1.5"/><path stroke="#ff6b6b" d="M230.4 125.3h46M253.4 102.3v46"/><circle cx="366.6" cy="125.3" r="17" stroke="#4fd8e8" stroke-width="1.5"/><path stroke="#ff6b6b" d="M343.6 125.3h46M366.6 102.3v46"/><circle cx="446.7" cy="205.4" r="17" stroke="#4fd8e8" stroke-width="1.5"/><path stroke="#ff6b6b" d="M423.7 205.4h46M446.7 182.4v46"/><g stroke="#f7d154"><path d="M704 72H872M704 452H872M862 72V452M650 458V506M700 458V482M800 360V506M650 474H700M650 498H800M373.6 109.8L394.6 46H498.6"/></g><path fill="#f7d154" d="M862 72l-3 9h6zM862 452l-3 -9h6zM650 474l9 -3v6zM700 474l-9 -3v6zM650 498l9 -3v6zM800 498l-9 -3v6z"/></g><g fill="#7ee787" font-size="13" font-family="Onest,Segoe UI,sans-serif"><text x="398.6" y="40">8 × Ø17 furos</text><text transform="translate(856 262) rotate(-90)" text-anchor="middle">Ø190</text><text x="675" y="469" text-anchor="middle">25</text><text x="745" y="493" text-anchor="middle">75</text><text x="725" y="254" text-anchor="middle">Ø58</text><text x="40" y="500" fill="#9fb0c8">Flange Ø190, vista e corte A-A</text></g></symbol></defs></svg>
+
 <header class="top">
-  <div class="wrap">
-    <a class="brand" href="./"><img src="icon.png" alt="" width="32" height="32">LinceDesk</a>
+  <div class="bar">
+    <a class="logo" href="./"><img src="icon.png" alt="" width="36" height="36">LinceDesk</a>
     <nav aria-label="Seções">
+      <a href="#nitidez">Nitidez</a>
+      <a href="#seguranca">Segurança</a>
       <a href="#recursos">Recursos</a>
       <a href="#como-usar">Como usar</a>
-      <a href="#seguranca">Segurança</a>
-      <a href="https://github.com/ricardohdev/LinceDesk">GitHub</a>
+      <a href="#perguntas">Perguntas</a>
     </nav>
+    <a class="btn" href="#baixar">Baixar</a>
+  </div>
+
+  <div class="pitch">
+    <h1>Acesso remoto nítido e rápido para a sua rede</h1>
+    <div>
+      <p>Controle outro PC Windows da mesma rede e veja cada linha do desenho como ela é. Sem nuvem, sem conta e sem sessão RDP.</p>
+      <div class="acts">
+        <a class="btn" href="https://github.com/ricardohdev/LinceDesk/releases/latest/download/LinceDesk.exe">Baixar para Windows</a>
+        <a class="btn line" href="https://github.com/ricardohdev/LinceDesk">Ver o código</a>
+      </div>
+      <small>Gratuito. Windows 10 e 11, 64 bits. Um único arquivo de 1,9 MB.</small>
+    </div>
+  </div>
+
+  <div class="stage" id="stage">
+    <div class="win" role="img" aria-label="Ilustração da janela remota do LinceDesk mostrando um desenho técnico aberto no computador SERVIDOR">
+      <div class="tb"><div class="who"><b>SERVIDOR</b><span>192.168.0.20:47890</span></div><i>Tela 1</i><i>60 fps</i><i class="on">Ajustar</i><i>Tela cheia</i><i>Enviar</i><i class="end">Desconectar</i></div>
+      <div class="scr" id="view"><svg viewBox="0 0 960 540"><use href="#cad"/></svg><div class="cx"></div><div class="cy"></div></div>
+      <div class="st"><b>Conectado</b><span>1920×1080</span><span>F11: tela cheia</span></div>
+    </div>
+    <div class="host">
+      <p><b>O programa roda lá.</b> Você trabalha daqui, com o seu mouse e o seu teclado.</p>
+      <div aria-hidden="true">
+        <div class="mon"><div class="scr"><svg viewBox="0 0 960 540"><use href="#cad"/></svg><div class="cx"></div><div class="cy"></div></div></div>
+        <div class="foot"></div><div class="base"></div>
+      </div>
+    </div>
   </div>
 </header>
 
 <main>
-  <div class="hero">
-    <div class="wrap">
-      <div>
-        <p class="eyebrow">Gratuito e de código aberto</p>
-        <h1>Acesso remoto rápido para a sua rede local</h1>
-        <p class="lead">Controle outro computador Windows da mesma rede com vídeo H.264 de baixa latência e criptografia de ponta a ponta. Sem nuvem, sem conta e sem instalação: é um único executável.</p>
-        <div class="actions">
-          <a class="btn primary" href="https://github.com/ricardohdev/LinceDesk/releases/latest">Baixar a última versão</a>
-          <a class="btn ghost" href="https://github.com/ricardohdev/LinceDesk">Ver o código-fonte</a>
-        </div>
-        <p class="note">Windows 10 e 11, 64 bits. Executável único de cerca de 1,7 MB. Licença MIT.</p>
-      </div>
-      <div class="hero-art">
-        <img src="icon.png" alt="Ícone do LinceDesk" width="240" height="240">
-      </div>
+<section class="band" id="nitidez">
+  <h2>Linha fina continua fina</h2>
+  <p class="intro">Vídeo muito comprimido borra texto pequeno e altera a cor de linhas finas. O LinceDesk envia sem perda o que está parado na tela, pixel a pixel.</p>
+  <figure>
+    <div class="cmp" id="cmp">
+      <img src="img/nitidez-h264.png" width="1600" height="900" alt="Trecho do desenho em vídeo H.264: a cota amarela fica esverdeada e há manchas em volta das linhas">
+      <img src="img/nitidez-original.png" width="1600" height="900" alt="O mesmo trecho sem perda: cores e contornos exatos">
+      <span>Só vídeo H.264</span><span>Sem perda</span>
+      <input type="range" id="split" min="0" max="100" value="50" aria-label="Comparar vídeo H.264 com imagem sem perda">
+    </div>
+    <figcaption>Arraste para comparar. Trecho do desenho acima ampliado 4 vezes: à esquerda, o terceiro quadro de um vídeo H.264 a 1,5 Mb/s, logo que o desenho aparece; à direita, os pixels originais. Com a tela parada, o vídeo melhora aos poucos. Demonstração gerada com o codificador x264, fora do LinceDesk.</figcaption>
+  </figure>
+  <div class="pair">
+    <div><h3>Parado ou mudando pouco</h3><p>A imagem chega idêntica à do outro PC. Textos, cotas e linhas coloridas não perdem nada.</p></div>
+    <div><h3>Pan, zoom e vídeo</h3><p>O H.264 cobre só o que se move muito, em até 60 fps, e ajusta a qualidade ao que a rede aguenta.</p></div>
+  </div>
+</section>
+
+<section class="band deep" id="seguranca">
+  <h2>De um PC ao outro, sem ninguém no meio</h2>
+  <p class="intro">Os dois computadores se conectam direto pela sua rede. Não há servidor intermediário, telemetria nem cadastro.</p>
+  <div class="link">
+    <div><svg viewBox="0 0 260 170" aria-hidden="true"><path fill="#0b4a56" d="M40 8h180a10 10 0 0 1 10 10v112H30V18A10 10 0 0 1 40 8z"/><path fill="#4fd0d6" d="M42 20h176v98H42z"/><path fill="#5ab4f2" d="M218 20v98H98z"/><path fill="#d8f3f4" d="M8 130h244l-10 18a8 8 0 0 1-7 4H25a8 8 0 0 1-7-4z"/><path fill="#8fc9cf" d="M104 130h52l-5 7h-42z"/></svg><b>Seu PC</b><small>Vê a tela e controla</small></div>
+    <div class="wire"><p>Mouse e teclado vão</p><p>Imagem vem</p></div>
+    <div><svg viewBox="0 0 260 170" aria-hidden="true"><path fill="#d8f3f4" d="M108 124h44l6 32h-56z"/><path fill="#8fc9cf" d="M108 124h44l2 11h-48z"/><rect x="76" y="154" width="108" height="9" rx="4" fill="#d8f3f4"/><rect x="24" y="4" width="212" height="122" rx="10" fill="#0b4a56"/><path fill="#4fd0d6" d="M36 16h188v98H36z"/><path fill="#5ab4f2" d="M224 16v98H96z"/></svg><b>PC com o programa</b><small>Roda tudo na sessão local</small></div>
+  </div>
+  <dl class="facts">
+    <div><dt>AES-256-GCM</dt><dd>Toda a sessão é cifrada, com chaves separadas para cada sentido.</dd></div>
+    <div><dt>12 caracteres</dt><dd>Senha aleatória, guardada com a proteção do Windows. Trocar vale na hora.</dd></div>
+    <div><dt>5 tentativas</dt><dd>Depois de cinco senhas erradas, o IP fica bloqueado por 30 segundos.</dd></div>
+    <div><dt>Você confirma</dt><dd>Se quiser, cada conexão pede permissão. Sem resposta em 30 segundos, é recusada.</dd></div>
+  </dl>
+</section>
+
+<section class="band" id="recursos">
+  <h2>O que já vem no executável</h2>
+  <p class="intro">Feito em C++ nativo com as APIs do próprio Windows. O mesmo arquivo serve para acessar e para ser acessado.</p>
+  <div class="feat">
+    <div><h3>Imagem</h3><ul>
+      <li><b>15 a 60 fps.</b> Quem acessa muda a taxa sem reconectar.</li>
+      <li><b>Resolução nativa opcional.</b> Até 4096×2304. O padrão é 1080p.</li>
+      <li><b>Vários monitores.</b> Alterne entre as telas pela barra da janela.</li>
+      <li><b>Placa de vídeo opcional.</b> Alivia o processador do PC acessado.</li></ul></div>
+    <div><h3>Controle</h3><ul>
+      <li><b>Teclado completo.</b> Alt+Tab e a tecla Windows vão para o outro PC.</li>
+      <li><b>Ponteiro igual ao de lá.</b> Texto, mão e redimensionar aparecem certos.</li>
+      <li><b>Bloqueio local.</b> Trave mouse e teclado do PC acessado durante a sessão.</li>
+      <li><b>Um acesso por vez.</b> Ninguém divide o mouse com você.</li></ul></div>
+    <div><h3>Arquivos e texto</h3><ul>
+      <li><b>Arraste e solte.</b> O arquivo vai para <code>Downloads\LinceDesk</code> do outro PC.</li>
+      <li><b>Nos dois sentidos.</b> Com progresso e sem travar a imagem.</li>
+      <li><b>Copiar e colar.</b> O texto copiado sincroniza entre os dois PCs.</li></ul></div>
+    <div><h3>Disponibilidade</h3><ul>
+      <li><b>Reconexão automática.</b> Se a rede cair, ele tenta voltar por até 2 minutos.</li>
+      <li><b>Tela de login e avisos do Windows.</b> Com o serviço opcional ativado.</li>
+      <li><b>Bandeja e início automático.</b> O PC fica acordado enquanto aceita conexões.</li></ul></div>
+  </div>
+</section>
+
+<section class="band use" id="como-usar">
+  <h2>Conecte em três passos</h2>
+  <p class="intro">Use a mesma versão do LinceDesk nos dois computadores.</p>
+  <ol class="steps">
+    <li><div class="ui" aria-hidden="true"><small>Endereço para conexão</small><strong>192.168.0.20</strong><small>Senha de acesso</small><div><span>••••••••••••</span><em>Copiar</em></div></div>
+      <div><h3>Abra no PC que será acessado</h3><p>Inicie o servidor em <b>Este computador</b> e anote o endereço e a senha.</p></div></li>
+    <li><div class="ui" aria-hidden="true"><div style="margin:0 0 8px"><em>Liberar firewall</em></div><ul class="menu"><li>Só redes privadas (recomendado)</li><li>Rede local, inclusive marcada como Pública</li><li>Qualquer origem (VPN ou outra sub-rede)</li></ul></div>
+      <div><h3>Libere o firewall</h3><p>Só na primeira vez. O botão cria a regra para o LinceDesk e pede permissão de administrador.</p></div></li>
+    <li><div class="ui" aria-hidden="true"><small>Endereço IP ou nome do computador</small><div><span>192.168.0.20</span></div><small>Senha de acesso</small><div><span>••••••••••••</span></div><div style="margin-top:14px"><em class="go">Conectar</em></div></div>
+      <div><h3>Conecte do seu PC</h3><p>Em <b>Acessar computador</b>, digite o endereço e a senha. A tela do outro PC abre em uma janela.</p></div></li>
+  </ol>
+</section>
+
+<section class="band faq" id="perguntas">
+  <h2>Antes de baixar</h2>
+  <div>
+    <details open><summary>Por que não usar a Área de Trabalho Remota?</summary><p>Alguns programas com licença presa ao computador entram em modo de avaliação dentro de uma sessão RDP. O LinceDesk não cria sessão: ele mostra a tela física, e o programa continua rodando como se você estivesse na frente do PC.</p></details>
+    <details><summary>O Windows mostrou um aviso. É normal?</summary><p>Sim. O executável ainda não tem assinatura digital, então o SmartScreen pode avisar, e alguns antivírus sinalizam programas de acesso remoto sem assinatura. Para saber se o arquivo é o original, compare o SHA-256 dele com o publicado em <a href="https://github.com/ricardohdev/LinceDesk/releases/latest">cada versão</a>. No PowerShell:</p><code class="cmd">Get-FileHash .\LinceDesk.exe</code></details>
+    <details><summary>Funciona pela internet?</summary><p>Somente com uma VPN entre os dois computadores. O LinceDesk foi feito para rede local e usa IPv4. O protocolo não passou por auditoria externa, então não exponha a porta direto na internet.</p></details>
+    <details><summary>O que ele ainda não faz?</summary><p>Não transmite áudio, não tem chat, não envia pastas inteiras e aceita uma sessão por vez em cada PC. Roda apenas no Windows.</p></details>
+    <details><summary>Como atualizo?</summary><p>Feche o LinceDesk, troque o executável pelo novo e abra de novo, nos dois PCs. Ele não se atualiza sozinho nem baixa nada por conta própria. Se você usa o serviço do Windows, clique em <b>Aplicar ao serviço</b> depois da troca.</p></details>
+  </div>
+</section>
+
+<section class="band get" id="baixar">
+  <img src="icon.png" alt="" width="256" height="256">
+  <div>
+    <h2>Baixe e abra. Não precisa instalar.</h2>
+    <p>O LinceDesk está em versão beta, é gratuito e tem código aberto sob a licença MIT.</p>
+    <div class="acts">
+      <a class="btn" href="https://github.com/ricardohdev/LinceDesk/releases/latest/download/LinceDesk.exe">Baixar LinceDesk.exe</a>
+      <a class="btn line" href="https://github.com/ricardohdev/LinceDesk/releases">Novidades e SHA-256</a>
     </div>
   </div>
-
-  <section id="recursos">
-    <div class="wrap">
-      <h2>Recursos</h2>
-      <p class="sub">Feito em C++ nativo com as APIs do próprio Windows, para usar pouco processamento e pouca rede.</p>
-      <div class="grid">
-        <div class="card"><h3>Vídeo H.264</h3><p>Codificação pelo Media Foundation do Windows, com ajuste automático de qualidade conforme a rede aguenta.</p></div>
-        <div class="card"><h3>Até 60 fps</h3><p>Captura por DXGI Desktop Duplication e envio de quadros só quando a tela muda.</p></div>
-        <div class="card"><h3>Sessão física, sem RDP</h3><p>Espelha a tela real do computador, sem criar uma sessão de Área de Trabalho Remota nem instalar drivers.</p></div>
-        <div class="card"><h3>Arquivos e área de transferência</h3><p>Envie arquivos nos dois sentidos, arraste e solte no visualizador e sincronize o texto copiado.</p></div>
-        <div class="card"><h3>Vários monitores</h3><p>Escolha qual tela acompanhar e alterne entre elas pela barra de ferramentas.</p></div>
-        <div class="card"><h3>Sem dependências</h3><p>Não precisa instalar nada: o mesmo executável funciona como host e como cliente.</p></div>
-      </div>
-    </div>
-  </section>
-
-  <section id="como-usar">
-    <div class="wrap">
-      <h2>Como usar</h2>
-      <p class="sub">Os dois computadores precisam estar na mesma rede e na mesma versão do LinceDesk.</p>
-      <ol class="steps">
-        <li><strong>No computador que será acessado,</strong> abra o <code>LinceDesk.exe</code> e anote o endereço IP e a senha mostrados em <em>Este computador</em>.</li>
-        <li><strong>Libere o firewall</strong> com o botão <em>Liberar firewall</em> na primeira vez, se o Windows pedir.</li>
-        <li><strong>No outro computador,</strong> abra o LinceDesk, vá em <em>Acessar computador</em>, digite o IP e a senha e clique em conectar.</li>
-      </ol>
-    </div>
-  </section>
-
-  <section id="seguranca">
-    <div class="wrap">
-      <h2>Segurança e privacidade</h2>
-      <div class="two">
-        <div class="card">
-          <h3>Conexão criptografada</h3>
-          <p>Cada mensagem é cifrada com AES-256-GCM, e os dois lados se autenticam pela senha com PBKDF2-HMAC-SHA256. Depois de 5 senhas erradas, o IP é bloqueado temporariamente, e o host pode exigir confirmação a cada conexão.</p>
-        </div>
-        <div class="card">
-          <h3>Nada sai da sua rede</h3>
-          <p>A conexão vai direto entre os dois computadores escolhidos por você. Não há telemetria, contas, servidores intermediários nem atualização automática.</p>
-        </div>
-      </div>
-      <p class="note">Antivírus às vezes sinalizam programas de acesso remoto sem assinatura digital. Confira o SHA-256 publicado em cada versão (<code>LinceDesk.exe.sha256</code>). O LinceDesk ainda não tem assinatura digital.</p>
-    </div>
-  </section>
+</section>
 </main>
 
 <footer>
-  <div class="wrap">
-    LinceDesk, por <a href="https://github.com/ricardohdev">Ricardo Ramos</a>. Código aberto sob a <a href="https://github.com/ricardohdev/LinceDesk/blob/main/LICENSE">licença MIT</a>.
-  </div>
+  <p>LinceDesk, por <a href="https://github.com/ricardohdev">Ricardo Ramos</a></p>
+  <a href="https://github.com/ricardohdev/LinceDesk">Código no GitHub</a>
+  <a href="https://github.com/ricardohdev/LinceDesk/issues">Relatar um problema</a>
+  <a href="https://github.com/ricardohdev/LinceDesk/blob/main/LICENSE">Licença MIT</a>
 </footer>
+
+<script>
+{
+  // Comparação de nitidez
+  const cmp = document.getElementById('cmp'), split = document.getElementById('split');
+  // O centro do botão anda só entre 24px e (largura - 24px); a linha acompanha.
+  const cut = () => {
+    const v = split.value / 100;
+    cmp.style.setProperty('--c', `calc(${v * 100}% + ${24 - 48 * v}px)`);
+  };
+  split.addEventListener('input', cut);
+  cut();
+
+  // A mira anda nos dois computadores: sozinha, ou com o mouse sobre a janela
+  const stage = document.getElementById('stage'), view = document.getElementById('view');
+  const put = (x, y) => { stage.style.setProperty('--x', x); stage.style.setProperty('--y', y); };
+  let held = false, seen = false, raf = 0, t = 0, last = 0;
+  const still = matchMedia('(prefers-reduced-motion: reduce)');
+  const step = now => {
+    t += Math.min(now - last, 50) / 1000; last = now;
+    put(50 + 34 * Math.sin(t * .42 + .3), 48 + 34 * Math.sin(t * .67 - .35));
+    raf = requestAnimationFrame(step);
+  };
+  const sync = () => {
+    cancelAnimationFrame(raf);
+    if (seen && !held && !still.matches) { last = performance.now(); raf = requestAnimationFrame(step); }
+  };
+  view.addEventListener('pointermove', e => {
+    const r = view.getBoundingClientRect();
+    if (!held) { held = true; sync(); }
+    put((e.clientX - r.left) / r.width * 100, (e.clientY - r.top) / r.height * 100);
+  });
+  for (const type of ['pointerleave', 'pointercancel']) view.addEventListener(type, () => { held = false; sync(); });
+  still.addEventListener('change', sync);
+  new IntersectionObserver(([e]) => { seen = e.isIntersecting; sync(); }).observe(stage);
+}
+</script>
 </body>
 </html>
