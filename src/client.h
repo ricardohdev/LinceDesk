@@ -74,6 +74,7 @@ public:
     bool connectionLost() const { return !peerClosed_.load(); }
     // After a failed connectTo: true when trying again may work (network, busy), false for wrong password, refusal...
     bool canRetry() const { return !fatal_; }
+    bool hostBusy() const { return busy_; } // after a failed connectTo: another session still holds the host
     const std::string& host() const { return host_; }
     uint16_t port() const { return port_; }
     const std::string& password() const { return password_; }
@@ -135,6 +136,7 @@ private:
     std::string host_, password_;
     uint16_t port_ = 0;
     bool fatal_ = false;
+    bool busy_ = false;
     std::atomic<bool> peerClosed_{false};
     FileLane fileLane_;
     FileWindow window_;
