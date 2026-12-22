@@ -70,6 +70,14 @@ int main() {
         check(ra == rb, "NV12 -> BGRA: SIMD igual ao escalar");
     }
 
+    {
+        auto look = [](h264::Codec c, std::vector<uint8_t> au) { bool k = false, s = false; h264::inspectAccessUnit(c, au, k, s); return int(k) + 2 * int(s); };
+        check(look(h264::Codec::HEVC, { 0, 0, 0, 1, 0x40, 1, 0, 0, 0, 1, 0x42, 1, 9, 0, 0, 1, 0x26, 1, 9 }) == 3 && // VPS, SPS, IDR_W_RADL
+              look(h264::Codec::HEVC, { 0, 0, 1, 0x28, 1, 9 }) == 1 && look(h264::Codec::HEVC, { 0, 0, 1, 0x02, 1, 9 }) == 0 &&
+              look(h264::Codec::H264, { 0, 0, 0, 1, 0x67, 1, 0, 0, 1, 0x65, 9 }) == 3 && look(h264::Codec::H264, { 0, 0, 1, 0x41, 9 }) == 0,
+              "quadro-chave e cabecalhos em H.264 e H.265");
+    }
+
     check(h264::decoderAvailable(), "decodificador H.264 disponivel");
 
     const int w = 1366, h = 768, fps = 30, frames = 30;
@@ -163,6 +171,34 @@ int main() {
         }
         std::printf("      PSNR minimo: %.1f dB\n", worst);
         check(ok && n == 20 && worst > 28.0, "codificar com placa de video permitida");
+    }
+
+    // H.265 needs a capable video card (and the HEVC extension to decode): checked where they exist, e.g. not on CI.
+    {
+        h264::Encoder gpu;
+        h264::Decoder d2;
+        const bool encodes = gpu.init(w, h, fps, 2600, err, true, h264::Codec::HEVC);
+        if (encodes) std::wprintf(L"      H.265 codifica: %ls\n", gpu.name().c_str());
+        else std::wprintf(L"      H.265 nao codifica aqui: %ls\n", err.c_str());
+        const h264::HevcSupport s = h264::hevcDecodeSupport();
+        std::printf("      H.265 decodifica: %s\n", s == h264::HevcSupport::Ok ? "sim" : s == h264::HevcSupport::NoExtension ? "nao, falta a extensao HEVC" : "nao, a placa de video nao suporta");
+        check(encodes == gpu.ready() && (!encodes || gpu.hardware()), "H.265 so com placa de video");
+        if (encodes && s == h264::HevcSupport::Ok) {
+            bool ok = d2.init(gpu.codedWidth(), gpu.codedHeight(), err, h264::Codec::HEVC);
+            double worst = 99;
+            int n = 0;
+            for (int i = 0; ok && i < 20; ++i) {
+                makeFrame(src, w, h, i);
+                bool key = false, got = false;
+                ok = gpu.encode(src.data(), w * 4, i == 0 || i == 10, au, key) && !au.empty() && (key || (i != 0 && i != 10)) &&
+                     dec_ok(d2, au, w, h, out, got);
+                if (got) { ++n; if (i >= 3) worst = std::min(worst, psnr(src, out, w, h)); }
+            }
+            std::printf("      H.265 PSNR minimo: %.1f dB\n", worst);
+            check(ok && n == 20 && worst > 28.0, "ida e volta em H.265");
+        } else {
+            std::printf("[PULADO] ida e volta em H.265\n");
+        }
     }
 
     dec.shutdown();

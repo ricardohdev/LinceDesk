@@ -118,6 +118,8 @@ private:
     void handleFileMessage(uint16_t type, std::vector<uint8_t>& payload);
     void writeFileMessage(uint16_t type, std::vector<uint8_t>& payload);
     void requestKeyframe();
+    void refuseHevc();
+    void explainHevc(); // tells the user when the host wants H.265 and this computer cannot show it
     std::wstring closeReason_;
     void sendPingIfDue(bool force = false);
     void sendTransferEvent(const ClientTransferEvent& ev);
@@ -164,6 +166,9 @@ private:
     std::unique_ptr<h264::Decoder> decoder_; // rx thread only
     bool decoderNeedsKey_ = true;
     bool keyRequested_ = false;
+    bool hevcRefused_ = false;
+    bool hevcExplained_ = false;
+    int hevcTrouble_ = 0; // pictures the H.265 decoder failed or held back
     std::atomic<int> frameTarget_{0};
 
     // Stats.

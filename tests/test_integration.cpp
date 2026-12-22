@@ -1,6 +1,7 @@
 #include "../src/net.h"
 #include "../src/server.h"
 #include "../src/client.h"
+#include "../src/h264.h"
 #include "../src/common.h"
 #include <atomic>
 #include <chrono>
@@ -135,6 +136,7 @@ int main() {
     });
     Sleep(150);
 
+    h264::setHevcSupportForTest(h264::HevcSupport::Ok); // the host tries H.265 below; without a capable card it must fall back
     // Connect for real.
     auto client = std::make_shared<ClientSession>();
     ClientSessionInfo info; std::wstring cerr;
@@ -234,8 +236,20 @@ int main() {
         setMonitorsForTest({});
         expect(waitFor([&] { return client->frameSize(nw, nh) && nw == fw && nh == fh; }, 5000), "stream returns to the original resolution");
         server.setGpuEncode(false);
+        {
+            const int f0 = frames;
+            auto said = [&](const wchar_t* what) {
+                for (auto& ev : eventsSnapshot()) if (ev.text.find(what) != std::wstring::npos) return true;
+                return false;
+            };
+            server.setHevc(true);
+            expect(waitFor([&] { return said(L"usando H.264") || said(L"Vídeo: H.265"); }, 5000), "H.265 tried mid-session");
+            expect(waitFor([&] { return frames.load() > f0; }, 5000) && client->isAlive(), "session goes on after trying H.265");
+            server.setHevc(false);
+            Sleep(300);
+        }
         for (auto& ev : eventsSnapshot())
-            if (ev.text.find(L"H.264 via") != std::wstring::npos) printf("      %ls\n", ev.text.c_str());
+            if (ev.text.find(L"H.264 via") != std::wstring::npos || ev.text.find(L"H.265") != std::wstring::npos) printf("      %ls\n", ev.text.c_str());
     }
 
     // Busy rejection while first client connected.

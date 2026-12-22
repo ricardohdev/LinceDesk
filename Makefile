@@ -39,7 +39,7 @@ tests/test_integration.exe: tests/test_integration.cpp src/server.cpp src/client
 	$(CXX) $(CXXFLAGS) -static -static-libgcc -static-libstdc++ tests/test_integration.cpp src/server.cpp src/client.cpp $(CORE_SRCS) -o $@ $(TEST_LIBS)
 
 tests/test_h264.exe: tests/test_h264.cpp src/h264.cpp
-	$(CXX) $(CXXFLAGS) -static -static-libgcc -static-libstdc++ tests/test_h264.cpp src/h264.cpp -o $@ -lmfplat -lmfuuid -lole32 -loleaut32 -luuid
+	$(CXX) $(CXXFLAGS) -static -static-libgcc -static-libstdc++ tests/test_h264.cpp src/h264.cpp -o $@ -ld3d11 -ldxgi -lmfplat -lmfuuid -lole32 -loleaut32 -luuid
 
 # Without arguments it only runs the agent; "--install dist/LinceDesk.exe" installs and removes the real service.
 SERVICE_TEST_OBJS = $(filter-out build/main.o build/launcher.o build/viewer.o build/videoview.o,$(OBJS))

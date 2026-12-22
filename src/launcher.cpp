@@ -482,6 +482,7 @@ void LauncherWindow::startHost() {
     opt.clipboard = cfg_.clipboardSync;
     opt.keepAwake = cfg_.keepAwake;
     opt.gpuEncode = cfg_.gpuEncode;
+    opt.hevc = cfg_.hevc;
     opt.sharp = cfg_.sharp;
     opt.nativeResolution = cfg_.nativeResolution;
     std::wstring err;
@@ -561,6 +562,14 @@ void LauncherWindow::toggleGpuEncode() {
     cfg_.save();
     addLog(0, cfg_.gpuEncode ? L"Vídeo codificado pela placa de vídeo, se ela for compatível: menos processador, um pouco mais de atraso."
                              : L"Vídeo codificado pelo processador.", true);
+}
+
+void LauncherWindow::toggleHevc() {
+    cfg_.hevc = !cfg_.hevc;
+    server_.setHevc(cfg_.hevc);
+    cfg_.save();
+    addLog(0, cfg_.hevc ? L"Vídeo em H.265 quando as placas de vídeo dos dois PCs suportarem: menos rede em pan, zoom e vídeos. Senão, H.264."
+                        : L"Vídeo em H.264.", true);
 }
 
 void LauncherWindow::toggleSharp() {
@@ -879,6 +888,7 @@ void LauncherWindow::showTrayMenu() {
     AppendMenuW(m, MF_STRING | (cfg_.keepAwake ? MF_CHECKED : 0), 4, L"Manter este PC acordado com o servidor ativo");
     AppendMenuW(m, MF_STRING | (cfg_.sharp ? MF_CHECKED : 0), 9, L"Nitidez para CAD (imagem exata quando a tela para)");
     AppendMenuW(m, MF_STRING | (cfg_.gpuEncode ? MF_CHECKED : 0), 5, L"Usar a placa de vídeo para transmitir (menos CPU)");
+    AppendMenuW(m, MF_STRING | (cfg_.hevc ? MF_CHECKED : 0), 10, L"Vídeo H.265 (menos rede; exige placa de vídeo compatível nos dois PCs)");
     AppendMenuW(m, MF_STRING | (cfg_.nativeResolution ? MF_CHECKED : 0), 6, L"Transmitir na resolução nativa (telas acima de 1080p)");
     AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
     AppendMenuW(m, MF_STRING, 3, L"Sair");
@@ -899,6 +909,7 @@ void LauncherWindow::showTrayMenu() {
     else if (cmd == 7) toggleService();
     else if (cmd == 8) applyService();
     else if (cmd == 9) toggleSharp();
+    else if (cmd == 10) toggleHevc();
 }
 
 void LauncherWindow::handleTray(WPARAM, LPARAM lParam) {

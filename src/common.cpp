@@ -253,6 +253,7 @@ void Config::load() {
             else if (k == "clipboardSync") clipboardSync = (v == "1");
             else if (k == "keepAwake") keepAwake = (v == "1");
             else if (k == "gpuEncode") gpuEncode = (v == "1");
+            else if (k == "hevc") hevc = (v == "1");
             else if (k == "sharp") sharp = (v == "1");
             else if (k == "nativeResolution") nativeResolution = (v == "1");
             else if (k == "lastHost") lastHost = v;
@@ -311,6 +312,7 @@ void Config::save() const {
     f << "keepAwake=" << (keepAwake ? 1 : 0) << "\r\n";
     f << "sharp=" << (sharp ? 1 : 0) << "\r\n";
     f << "gpuEncode=" << (gpuEncode ? 1 : 0) << "\r\n";
+    f << "hevc=" << (hevc ? 1 : 0) << "\r\n";
     f << "nativeResolution=" << (nativeResolution ? 1 : 0) << "\r\n";
     f << "lastHost=" << lastHost << "\r\n";
     f << "lastPort=" << lastPort << "\r\n";
@@ -325,7 +327,7 @@ void Config::save() const {
 std::string Config::toServiceText() const {
     std::ostringstream o;
     o << "port=" << port << "\nfps=" << fps << "\nmonitor=" << monitor << "\nrequireApproval=" << requireApproval
-      << "\nclipboardSync=" << clipboardSync << "\nkeepAwake=" << keepAwake << "\ngpuEncode=" << gpuEncode << "\nsharp=" << sharp
+      << "\nclipboardSync=" << clipboardSync << "\nkeepAwake=" << keepAwake << "\ngpuEncode=" << gpuEncode << "\nhevc=" << hevc << "\nsharp=" << sharp
       << "\nnativeResolution=" << nativeResolution << "\npassword=" << hostPassword << "\nend\n";
     return o.str();
 }
@@ -349,6 +351,7 @@ bool Config::fromServiceText(const std::string& text) {
         else if (k == "clipboardSync") clipboardSync = n != 0;
         else if (k == "keepAwake") keepAwake = n != 0;
         else if (k == "gpuEncode") gpuEncode = n != 0;
+        else if (k == "hevc") hevc = n != 0;
         else if (k == "sharp") sharp = n != 0;
         else if (k == "nativeResolution") nativeResolution = n != 0;
     }
