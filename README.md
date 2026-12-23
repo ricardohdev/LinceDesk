@@ -60,7 +60,7 @@ Dicas:
 - Telas maiores que 1920x1080 são reduzidas para 1080p na transmissão. Para ver todos os detalhes, marque **Transmitir na resolução nativa** no menu da bandeja do servidor (até 4096x2304; gasta mais rede e processador).
 - Em **Acessar computador**, o último PC acessado aparece pelo nome. Clique nele para reconectar; se **Lembrar senha neste computador** estiver desmarcado, o LinceDesk pede só a senha.
 - **Gerar nova** troca a senha na hora, sem reiniciar o servidor.
-- Na janela remota: `Alt+F11` alterna tela cheia, **Enviar** (ou arrastar arquivos) transfere arquivos.
+- Na janela remota: `Alt+F11` alterna tela cheia (até o beta11, `F11`), **Enviar** (ou arrastar arquivos) transfere arquivos.
 
 ## Serviço do Windows (opcional)
 
