@@ -107,7 +107,16 @@ struct HandshakeKeys {
     uint8_t encS2C[32]; // AES-256-GCM key server -> client
     uint8_t nonceC2S[4];
     uint8_t nonceS2C[4];
+    // The optional UDP path (udp.h) has keys of its own, so it can never repeat a nonce of the TCP channel.
+    uint8_t udpC2S[32];
+    uint8_t udpS2C[32];
+    uint8_t udpNonceC2S[4];
+    uint8_t udpNonceS2C[4];
 };
+
+// AES-256-GCM key handle (CNG). Release with releaseGcmKey, also after a failure.
+bool initGcmKey(void*& outAlg, void*& outKey, const uint8_t key[32]);
+void releaseGcmKey(void*& alg, void*& key);
 
 void deriveHandshakeKeys(const std::string& password, const uint8_t clientNonce[32],
                          const uint8_t serverNonce[32], HandshakeKeys& out);

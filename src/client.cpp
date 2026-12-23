@@ -109,7 +109,7 @@ bool ClientSession::connectTo(const std::string& host, uint16_t port, const std:
     if (status != proto::HS_OK) return fail(L"O servidor recusou a conexão (código " + std::to_wstring(status) + L").");
 
     const uint8_t* snonce = sheader + 8;
-    net::HandshakeKeys hk;
+    net::HandshakeKeys& hk = hk_;
     net::deriveHandshakeKeys(password, cnonce, snonce, hk);
     if (!net::sendAll(sock_, hk.clientProof, 32)) return fail(L"Falha de rede ao enviar a autenticação.");
     uint8_t authReply[proto::kAuthReplySize];
@@ -158,6 +158,7 @@ bool ClientSession::connectTo(const std::string& host, uint16_t port, const std:
     if (!parseSessionInfo(payload, info)) return fail(L"Informações de sessão inválidas.");
     targetCount_ = int(info.targets.size());
     info_ = info;
+    tileSize_ = info.tileSize;
     frameTarget_ = info.currentTarget;
     infoOut = info;
     alive_ = true;
@@ -178,6 +179,8 @@ void ClientSession::start(ClientCallbacks callbacks) {
     wifi_.begin(sock_);
     window_.enable((info_.flags & proto::SF_FILE_ACK) != 0);
     fileLane_.start([this](uint16_t type, std::vector<uint8_t>& p) { handleFileMessage(type, p); });
+    frames_.start((info_.flags & proto::SF_UDP) != 0);
+    videoThread_ = std::thread([this] { videoLoop(); });
     rxThread_ = std::thread([this] { rxLoop(); });
     sendThread_ = std::thread([this] { senderLoop(); });
 }
@@ -188,8 +191,14 @@ void ClientSession::close() {
     if (sock_ != INVALID_SOCKET) ::shutdown(sock_, SD_BOTH);
     senderStop_ = true;
     outCv_.notify_all();
+    frames_.stop();
     if (rxThread_.joinable() && rxThread_.get_id() != std::this_thread::get_id()) rxThread_.join();
     if (sendThread_.joinable() && sendThread_.get_id() != std::this_thread::get_id()) sendThread_.join();
+    if (videoThread_.joinable()) videoThread_.join();
+    {
+        std::lock_guard<std::mutex> lk(udpMx_);
+        udp_.close();
+    }
     wifi_.end();
     fileLane_.stop();
     channel_.attach(INVALID_SOCKET);
@@ -231,77 +240,78 @@ void ClientSession::sendTransferEvent(const ClientTransferEvent& ev) {
     if (cb) cb(ev);
 }
 
+void ClientSession::updateStats() {
+    std::unique_lock<std::mutex> lk(statMx_, std::try_to_lock);
+    const uint64_t now = net::nowMs();
+    if (!lk || now - statWindowMs_ < 1000) return;
+    const double sec = double(now - statWindowMs_) / 1000.0;
+    fps_ = double(statFrames_.exchange(0)) / sec;
+    mbps_ = double(statBytes_.exchange(0)) / sec / 1e6;
+    statWindowMs_ = now;
+}
+
 void ClientSession::rxLoop() {
-    std::wstring reason;
-    closeReason_.clear();
-    uint64_t lastStat = net::nowMs();
-    statWindowMs_ = lastStat;
+    endReason_.clear();
+    bool lost = false;
     while (alive_) {
         uint16_t type = 0;
         std::vector<uint8_t> payload;
-        bool ok = channel_.recvMsg(type, payload);
-        if (!ok) {
-            reason = L"Conexão perdida com o computador remoto.";
-            break;
-        }
+        if (!channel_.recvMsg(type, payload)) { lost = true; break; }
         bool keep = true;
         handleMessage(type, payload, keep);
-        if (!keep) {
-            reason = closeReason_.empty() ? L"Conexão encerrada." : closeReason_;
+        if (!keep) break;
+        sendPingIfDue();
+        updateStats();
+    }
+    frames_.stop();
+    if (videoThread_.joinable()) videoThread_.join();
+    std::wstring reason = !closeReason_.empty() ? closeReason_ : !endReason_.empty() ? endReason_
+                        : lost ? L"Conexão perdida com o computador remoto." : L"Conexão encerrada.";
+    if (closing_.load()) reason.clear();
+    finishFromRx(reason, !closing_.load());
+}
+
+// Decodes pictures in order, so a slow frame never delays input, files or the UDP path.
+void ClientSession::videoLoop() {
+    closeReason_.clear();
+    udp::FrameQueue::Item it;
+    while (frames_.pop(it)) {
+        const size_t bytes = it.payload.size();
+        const bool ok = it.type == proto::MSG_VIDEO_H264 ? applyH264(it.payload)
+                      : it.type == proto::MSG_EXACT_TILES ? applyExact(it.payload) : applyFrame(it.payload);
+        if (!ok) {
+            if (closeReason_.empty())
+                closeReason_ = it.type == proto::MSG_VIDEO_H264 ? L"Erro ao decodificar o vídeo H.264 recebido." : L"Erro ao decodificar a imagem recebida.";
             break;
         }
-        sendPingIfDue();
-        uint64_t now = net::nowMs();
-        if (now - lastStat >= 1000) {
-            double sec = double(now - lastStat) / 1000.0;
-            fps_ = double(statFrames_) / sec;
-            mbps_ = double(statBytes_) / sec / 1e6;
-            statFrames_ = 0;
-            statBytes_ = 0;
-            lastStat = now;
-        }
+        ++statFrames_;
+        statBytes_ += bytes;
+        updateStats();
+        if (cb_.onFrame) cb_.onFrame();
     }
+    frames_.stop(); // the receive thread may be waiting for room
     if (decoder_) decoder_->shutdown(); // Media Foundation objects are released on the thread that created them
-    if (closing_.load()) reason.clear();
-    else if (reason.empty()) reason = L"Conexão encerrada.";
-    finishFromRx(reason, !closing_.load());
+    if (alive_ && sock_ != INVALID_SOCKET) ::shutdown(sock_, SD_BOTH); // ends the receive thread too
 }
 
 void ClientSession::handleMessage(uint16_t type, std::vector<uint8_t>& payload, bool& keepGoing) {
     net::ByteReader r(payload);
     switch (type) {
-        case proto::MSG_VIDEO_FRAME: {
-            bool ok = applyFrame(payload);
-            if (!ok) {
-                keepGoing = false;
-                closeReason_ = L"Erro ao decodificar a imagem recebida.";
-                return;
-            }
-            ++statFrames_;
-            statBytes_ += payload.size();
-            if (cb_.onFrame) cb_.onFrame();
+        case proto::MSG_VIDEO_FRAME:
+        case proto::MSG_VIDEO_H264:
+        case proto::MSG_EXACT_TILES:
+            frames_.pushTcp(type, std::move(payload));
+            return;
+        case proto::MSG_UDP_READY: {
+            uint16_t port = 0;
+            if (!r.u16(port)) return;
+            udp_.setServerPort(port);
+            if (port == 0 && cb_.onUdp) cb_.onUdp(false);
             return;
         }
-        case proto::MSG_VIDEO_H264: {
-            if (!applyH264(payload)) {
-                keepGoing = false;
-                if (closeReason_.empty()) closeReason_ = L"Erro ao decodificar o vídeo H.264 recebido.";
-                return;
-            }
-            ++statFrames_;
-            statBytes_ += payload.size();
-            if (cb_.onFrame) cb_.onFrame();
-            return;
-        }
-        case proto::MSG_EXACT_TILES: {
-            if (!applyExact(payload)) {
-                keepGoing = false;
-                closeReason_ = L"Erro ao decodificar a imagem recebida.";
-                return;
-            }
-            ++statFrames_;
-            statBytes_ += payload.size();
-            if (cb_.onFrame) cb_.onFrame();
+        case proto::MSG_UDP_STATE: {
+            uint8_t on = 0;
+            if (r.u8(on) && cb_.onUdp) cb_.onUdp(on != 0);
             return;
         }
         case proto::MSG_CLIPBOARD: {
@@ -320,7 +330,7 @@ void ClientSession::handleMessage(uint16_t type, std::vector<uint8_t>& payload, 
             return;
         case proto::MSG_FILE_ACCEPT: {
             uint32_t id = 0; uint8_t status = 1;
-            if (!r.u32(id) || !r.u8(status)) { keepGoing = false; closeReason_ = L"Pacote de arquivo inválido."; return; }
+            if (!r.u32(id) || !r.u8(status)) { keepGoing = false; endReason_ = L"Pacote de arquivo inválido."; return; }
             handleAccept(id, status);
             return;
         }
@@ -340,6 +350,7 @@ void ClientSession::handleMessage(uint16_t type, std::vector<uint8_t>& payload, 
             ClientSessionInfo info;
             if (!parseSessionInfo(payload, info)) return;
             info_ = info;
+            tileSize_ = info.tileSize;
             targetCount_ = int(info.targets.size());
             if (cb_.onSessionInfo) cb_.onSessionInfo(info);
             return;
@@ -371,7 +382,7 @@ void ClientSession::handleMessage(uint16_t type, std::vector<uint8_t>& payload, 
             std::string txt(reinterpret_cast<const char*>(payload.data()), payload.size());
             std::wstring reason = wide(txt);
             peerClosed_ = true;
-            closeReason_ = reason.empty() ? L"Conexão encerrada pelo computador remoto." : reason;
+            endReason_ = reason.empty() ? L"Conexão encerrada pelo computador remoto." : reason;
             keepGoing = false;
             return;
         }
@@ -495,7 +506,7 @@ bool ClientSession::applyFrame(std::vector<uint8_t>& payload) {
 // Draws count tiles, which must be all that is left in r, on a w x h BGRA picture.
 bool ClientSession::readTiles(net::ByteReader& r, int count, int iw, int ih, uint8_t* dst) {
     const uint32_t w = uint32_t(iw), h = uint32_t(ih);
-    const int maxTile = std::max(64, info_.tileSize * 2);
+    const int maxTile = std::max(64, tileSize_.load() * 2);
     for (int i = 0; i < count; ++i) {
         uint16_t x = 0, y = 0, tw = 0, th = 0;
         uint8_t codec = 0, reserved = 0;
@@ -712,6 +723,18 @@ void ClientSession::requestTarget(int idx) {
 void ClientSession::requestFps(int fps) {
     net::ByteWriter w; w.u16(uint16_t(fps));
     channel_.sendMsg(proto::MSG_REQUEST_FPS, w.vec());
+}
+
+void ClientSession::setUdp(bool on) {
+    std::lock_guard<std::mutex> lk(udpMx_);
+    if (closing_) return;
+    if (on && !udp_.open(sock_, hk_, frames_, [this] { return latencyMs(); })) {
+        if (cb_.onUdp) cb_.onUdp(false);
+        return;
+    }
+    net::ByteWriter w;
+    w.u16(on ? udp_.port() : 0);
+    channel_.sendMsg(proto::MSG_UDP_OPEN, w.vec());
 }
 
 void ClientSession::sendMouse(uint8_t action, uint8_t button, int32_t data, uint16_t nx, uint16_t ny) {

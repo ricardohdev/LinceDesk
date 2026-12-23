@@ -3,6 +3,7 @@
 #include "events.h"
 #include "filelane.h"
 #include "wifi.h"
+#include "udp.h"
 #include <atomic>
 #include <mutex>
 #include <condition_variable>
@@ -46,6 +47,7 @@ struct ClientCallbacks {
     std::function<void(const std::wstring&)> onNotice;
     std::function<void(const ClientSessionInfo&)> onSessionInfo; // host monitors changed
     std::function<void(const ClientCursor&)> onCursor;
+    std::function<void(bool)> onUdp; // answer to setUdp and later changes: true = picture over UDP, false = over TCP
 };
 
 // Immutable picture shared with the receive thread. serial is unique within the process.
@@ -85,6 +87,7 @@ public:
     // Outgoing controls (thread-safe).
     void requestTarget(int idx);
     void requestFps(int fps); // needs SF_SET_FPS
+    void setUdp(bool on); // picture over UDP when the network lets it through; needs SF_UDP
     void sendMouse(uint8_t action, uint8_t button, int32_t data, uint16_t nx, uint16_t ny);
     void sendKey(uint16_t vk, uint16_t scan, uint32_t flags);
     void sendClipboardUtf8(const std::string& text);
@@ -104,6 +107,8 @@ public:
 
 private:
     void rxLoop();
+    void videoLoop();
+    void updateStats();
     static bool parseSessionInfo(const std::vector<uint8_t>& payload, ClientSessionInfo& info);
     void senderLoop();
     void handleMessage(uint16_t type, std::vector<uint8_t>& payload, bool& keepGoing);
@@ -118,7 +123,8 @@ private:
     void handleFileMessage(uint16_t type, std::vector<uint8_t>& payload);
     void writeFileMessage(uint16_t type, std::vector<uint8_t>& payload);
     void requestKeyframe();
-    std::wstring closeReason_;
+    std::wstring closeReason_; // video thread; read after it ended
+    std::wstring endReason_;   // receive thread
     void sendPingIfDue(bool force = false);
     void sendTransferEvent(const ClientTransferEvent& ev);
     void cleanupIncoming();
@@ -133,6 +139,12 @@ private:
     std::atomic<bool> closing_{false};
     std::atomic<bool> senderStop_{false};
     std::thread rxThread_;
+    std::thread videoThread_; // decodes; owns everything marked "video thread"
+    udp::FrameQueue frames_;
+    udp::Receiver udp_;
+    std::mutex udpMx_; // opening
+    net::HandshakeKeys hk_{};
+    std::atomic<int> tileSize_{64};
     std::thread sendThread_;
     std::mutex cbMx_;
 
@@ -145,23 +157,23 @@ private:
     FileWindow window_;
 
     // presentFrame_ is an immutable snapshot swapped under frameMx_; buffers are recycled once nobody holds them.
-    // rxFrame_ accumulates tiles (LZ4 mode only) and belongs to the receive thread, like framePool_.
+    // rxFrame_ accumulates tiles (LZ4 mode only) and belongs to the video thread, like framePool_.
     std::vector<std::shared_ptr<std::vector<uint8_t>>> framePool_;
     std::mutex frameMx_;
     std::shared_ptr<std::vector<uint8_t>> rxFrame_;
     std::shared_ptr<std::vector<uint8_t>> presentFrame_;
     bool presentNv12_ = false;
-    // BGRA picture that exact tiles are drawn on (receive thread). Out of date while plain video frames arrive.
+    // BGRA picture that exact tiles are drawn on (video thread). Out of date while plain video frames arrive.
     std::vector<uint8_t> canvas_;
     bool canvasCurrent_ = false;
     uint64_t presentSerial_ = 0;
     std::atomic<bool> nv12Out_{false};
-    int rxW_ = 0, rxH_ = 0; // rx thread only
+    int rxW_ = 0, rxH_ = 0; // video thread
     int fw_ = 0, fh_ = 0;
     int presentTarget_ = 0;
     std::vector<uint8_t> tileBuf_;
     WifiStreaming wifi_;
-    std::unique_ptr<h264::Decoder> decoder_; // rx thread only
+    std::unique_ptr<h264::Decoder> decoder_; // video thread
     bool decoderNeedsKey_ = true;
     bool keyRequested_ = false;
     std::atomic<int> frameTarget_{0};
@@ -171,9 +183,10 @@ private:
     std::atomic<double> mbps_{0.0};
     std::atomic<int> latencyMs_{-1};
     uint64_t lastPingMs_ = 0;
+    std::mutex statMx_;
     uint64_t statWindowMs_ = 0;
-    uint32_t statFrames_ = 0;
-    uint64_t statBytes_ = 0;
+    std::atomic<uint32_t> statFrames_{0};
+    std::atomic<uint64_t> statBytes_{0};
 
     // Files.
     struct Incoming {

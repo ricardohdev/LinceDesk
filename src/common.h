@@ -36,6 +36,7 @@ struct Config {
     int port = 47890;
     int fps = 60;
     int viewerFps = 0; // asked for when viewing another computer; 0 = whatever that computer is set to
+    bool viewerUdp = false; // ask for the picture over UDP when viewing another computer
     int monitor = 0; // -1 = all monitors (GDI), 0 = primary monitor (DXGI when available)
     bool requireApproval = false;
     bool blockLocalInput = false;
