@@ -520,9 +520,9 @@ void ViewerWindow::paintStatus(Graphics& g, int W, int H) {
         right = transferText_;
         rightCol = theme::col(theme::kPrimaryText);
     } else if (now < hintUntil_) {
-        right = L"F11: tela cheia  •  Ctrl+Alt+End: Ctrl+Alt+Del  •  arraste arquivos para enviar";
+        right = L"Alt+F11: tela cheia  •  Ctrl+Alt+End: Ctrl+Alt+Del  •  arraste arquivos para enviar";
     } else {
-        right = L"F11: tela cheia  •  Ctrl+Alt+End: Ctrl+Alt+Del";
+        right = L"Alt+F11: tela cheia  •  Ctrl+Alt+End: Ctrl+Alt+Del";
     }
     float rx = x + statsW;
     float rw = float(W) - S(14) - rx;
@@ -686,6 +686,12 @@ void ViewerWindow::resumeHookAfterMenu() {
     if (hwnd_ && GetForegroundWindow() == hwnd_ && session_ && session_->isAlive()) installHook();
 }
 
+// Keys the hook swallows may not show up in GetAsyncKeyState; keys pressed before the hook are only there.
+bool ViewerWindow::keyHeld(uint16_t left, uint16_t right) const {
+    return keysDown_.count(left) || keysDown_.count(right) ||
+           ((GetAsyncKeyState(left) | GetAsyncKeyState(right)) & 0x8000) != 0;
+}
+
 LRESULT ViewerWindow::onKeyHook(WPARAM wParam, const KBDLLHOOKSTRUCT& k) {
     bool down = (wParam == WM_KEYDOWN || wParam == WM_SYSKEYDOWN);
     bool up = (wParam == WM_KEYUP || wParam == WM_SYSKEYUP);
@@ -699,20 +705,28 @@ LRESULT ViewerWindow::onKeyHook(WPARAM wParam, const KBDLLHOOKSTRUCT& k) {
     uint32_t flags = ext ? uint32_t(proto::KEY_EXTENDED) : 0u;
 
     // Local hotkeys.
+    // Alt+F11 alone toggles full screen; plain F11 and other combinations belong to the remote programs (CAD uses F11).
     if (vk == VK_F11) {
-        if (down) {
-            if (!localDownKeys_.count(vk)) {
-                localDownKeys_.insert(vk);
-                toggleFullscreen();
+        if (up && localDownKeys_.erase(vk)) return 1;
+        if (down && localDownKeys_.count(vk)) return 1; // auto-repeat
+        const bool altOnly = keyHeld(VK_LMENU, VK_RMENU) && !keyHeld(VK_LCONTROL, VK_RCONTROL) &&
+                             !keyHeld(VK_LSHIFT, VK_RSHIFT) && !keyHeld(VK_LWIN, VK_RWIN);
+        if (down && altOnly && !keysDown_.count(vk)) {
+            localDownKeys_.insert(vk);
+            // The host already got the Alt press. Without another key before its release, Windows takes it
+            // as a lone Alt and moves the focus to the remote program's menu.
+            if (keysDown_.count(VK_LMENU) || keysDown_.count(VK_RMENU)) {
+                const uint16_t ctrlScan = uint16_t(MapVirtualKeyW(VK_LCONTROL, MAPVK_VK_TO_VSC));
+                session_->sendKey(VK_LCONTROL, ctrlScan, proto::KEY_DOWN);
+                session_->sendKey(VK_LCONTROL, ctrlScan, 0);
             }
-        } else {
-            localDownKeys_.erase(vk);
+            toggleFullscreen();
+            return 1;
         }
-        return 1;
     }
     if (vk == VK_END) {
-        bool ctrl = (GetAsyncKeyState(VK_CONTROL) & 0x8000) != 0;
-        bool alt = (GetAsyncKeyState(VK_MENU) & 0x8000) != 0;
+        bool ctrl = keyHeld(VK_LCONTROL, VK_RCONTROL);
+        bool alt = keyHeld(VK_LMENU, VK_RMENU);
         if (down && ctrl && alt) {
             if (!localDownKeys_.count(vk)) {
                 localDownKeys_.insert(vk);
@@ -764,7 +778,7 @@ void ViewerWindow::enterFullscreen() {
                  mi.rcMonitor.right - mi.rcMonitor.left, mi.rcMonitor.bottom - mi.rcMonitor.top,
                  SWP_FRAMECHANGED | SWP_SHOWWINDOW);
     computeLayout();
-    showToast(L"Tela cheia — pressione F11 para sair", 1, 4000);
+    showToast(L"Tela cheia — pressione Alt+F11 para sair", 1, 4000);
     invalidateAll();
 }
 

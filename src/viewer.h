@@ -63,6 +63,7 @@ private:
 
     bool installHook();
     void uninstallHook();
+    bool keyHeld(uint16_t left, uint16_t right) const;
     void releaseRemoteKeys();
     void suspendHookForMenu();
     void resumeHookAfterMenu();
